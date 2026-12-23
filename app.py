@@ -478,4 +478,105 @@ with tab2:
                     filtered_df = res_df
 
                 buy_cnt = len(res_df[res_df["Signal"].str.contains("BUY")])
-                sell_cnt = len(res_df)[res_df]
+                sell_cnt = len(res_df[res_df["Signal"].str.contains("SELL")])
+                conf_cnt = len(res_df[res_df["Confluence"].str.contains("YES")])
+
+                s1, s2, s3 = st.columns(3)
+                s1.metric("🟢 Bullish Setups", buy_cnt)
+                s2.metric("🔴 Bearish Setups", sell_cnt)
+                s3.metric("🔥 High-Probability (OB + FVG)", conf_cnt)
+
+                if filtered_df.empty:
+                    st.info("Selected filter ke hisaab se abhi koi active setup nahi mila.")
+                else:
+                    st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+
+# ==========================================
+# TAB 3: SMC BACKTESTER (TIME MACHINE)
+# ==========================================
+with tab3:
+    st.subheader(f"⏳ SMC Strategy Backtester — {symbol} ({interval} | {period})")
+    st.caption("Yeh pichle candles par Order Block + 50 EMA setups ko test karke Win Rate aur P&L dikhata hai.")
+
+    if df is not None and len(df) > 20:
+        bt_df = run_smc_backtest(df, rr1, capital, risk_pct)
+        if bt_df.empty:
+            st.info("Is timeframe aur period mein koi complete backtest setup nahi mila. Sidebar se Data Period badhakar try karein (e.g., 1mo ya 3mo).")
+        else:
+            closed_trades = bt_df[bt_df["Result"] != "OPEN ⏳"]
+            wins = len(closed_trades[closed_trades["Result"].str.contains("WIN")])
+            losses = len(closed_trades[closed_trades["Result"].str.contains("LOSS")])
+            total_closed = wins + losses
+            win_rate = round((wins / total_closed) * 100, 1) if total_closed > 0 else 0.0
+            net_pnl = round(closed_trades["Est. P&L (₹)"].sum(), 2)
+
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Total Setups", len(bt_df))
+            b2.metric("Win Rate", f"{win_rate}%", f"{wins}W / {losses}L")
+            b3.metric("Net Est. P&L", f"₹{net_pnl:,.2f}", delta_color="normal")
+            b4.metric("Risk per Trade", f"₹{capital * (risk_pct / 100):,.0f}")
+
+            st.dataframe(bt_df, use_container_width=True, hide_index=True)
+    else:
+        st.warning("Backtest ke liye sufficient data load nahi hua.")
+
+# ==========================================
+# TAB 4: LIVE STOCK NEWS
+# ==========================================
+with tab4:
+    st.subheader(f"📰 Latest Market News — {symbol}")
+    news_items = get_stock_news(symbol)
+
+    if not news_items:
+        st.info(f"{symbol} ke liye abhi koi recent news nahi mili. Custom stock (jaise RELIANCE.NS ya HDFCBANK.NS) select karke try karein.")
+    else:
+        for n in news_items:
+            st.markdown(f"**[{n['title']}]({n['link']})**  \n*{n['publisher']}*")
+            st.markdown("---")
+
+# ==========================================
+# TAB 5: RISK & EXIT MANAGER
+# ==========================================
+with tab5:
+    st.subheader("🛡️ Daily Risk & Partial Exit Manager")
+
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        st.markdown("#### 1. Daily Loss Limit Check")
+        daily_limit_pct = st.slider("Max Daily Loss Limit (% of Capital)", 1.0, 10.0, 3.0, 0.5)
+        loss_today = st.number_input("Aaj ka Realized Loss (₹)", min_value=0.0, value=0.0, step=500.0)
+        max_daily_loss = capital * (daily_limit_pct / 100)
+        remaining_risk = max_daily_loss - loss_today
+
+        if remaining_risk <= 0:
+            st.error(f"🛑 STOP TRADING! Aapki aaj ki daily loss limit (₹{max_daily_loss:,.0f}) poori ho chuki hai.")
+        else:
+            st.success(f"✅ Safe to Trade! Aaj ke liye ₹{remaining_risk:,.0f} ka risk budget bacha hai.")
+
+    with col_r2:
+        st.markdown("#### 2. Partial Profit & Trailing SL Plan")
+        default_entry = float(plan['entry']) if plan else 1000.0
+        default_sl = float(plan['sl']) if plan else 980.0
+        default_qty = int(plan['qty']) if plan and plan['qty'] > 0 else 50
+
+        e_price = st.number_input("Entry Price (₹)", value=default_entry, step=1.0)
+        s_price = st.number_input("Stop Loss (₹)", value=default_sl, step=1.0)
+        t_qty = st.number_input("Total Quantity", min_value=1, value=default_qty, step=1)
+
+        risk_per_share = abs(e_price - s_price)
+        is_long = e_price >= s_price
+        t1_price = round(e_price + risk_per_share * rr1, 2) if is_long else round(e_price - risk_per_share * rr1, 2)
+        t2_price = round(e_price + risk_per_share * rr2, 2) if is_long else round(e_price - risk_per_share * rr2, 2)
+
+        half_qty = t_qty // 2
+        rem_qty = t_qty - half_qty
+        profit_t1 = round(half_qty * risk_per_share * rr1, 2)
+        profit_t2 = round(rem_qty * risk_per_share * rr2, 2)
+        total_profit = round(profit_t1 + profit_t2, 2)
+
+        st.info(
+            f"**Step 1 (T1 @ ₹{t1_price}):** {half_qty} qty book karein → **+₹{profit_t1:,.2f}** profit.\n\n"
+            f"**Step 2 (Trailing SL):** Bachi hui {rem_qty} qty ka SL shift karke **Entry (₹{e_price})** par laayein (Zero Risk).\n\n"
+            f"**Step 3 (T2 @ ₹{t2_price}):** Bachi {rem_qty} qty exit karein → **+₹{profit_t2:,.2f}** profit.\n\n"
+            f"💰 **Total Target Profit:** **₹{total_profit:,.2f}**"
+        )
