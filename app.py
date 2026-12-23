@@ -31,7 +31,7 @@ def send_telegram_alert(bot_token, chat_id, message):
         "parse_mode": "Markdown"
     }
     try:
-        res = requests.post(url, json=payload,timeout=10 )
+        res = requests.post(url, json=payload, timeout=10)
         if res.status_code == 200:
             return True, "Alert sent!"
         return False, f"Error {res.status_code}: {res.text}"
@@ -54,6 +54,33 @@ def get_market_data(symbol, period, interval):
         return df
     except Exception:
         return None
+
+# News Fetching
+@st.cache_data(ttl=300)
+def get_stock_news(symbol):
+    try:
+        ticker = yf.Ticker(symbol)
+        raw_news = ticker.news or []
+        parsed = []
+        for item in raw_news[:10]:
+            content = item.get("content", item)
+            title = content.get("title") or item.get("title")
+            link = (
+                (content.get("canonicalUrl") or {}).get("url")
+                or (content.get("clickThroughUrl") or {}).get("url")
+                or item.get("link")
+                or "#"
+            )
+            publisher = (
+                (content.get("provider") or {}).get("displayName")
+                or item.get("publisher")
+                or "Market News"
+            )
+            if title:
+                parsed.append({"title": title, "publisher": publisher, "link": link})
+        return parsed
+    except Exception:
+        return []
 
 # 2. Fair Value Gap (FVG) Detection
 def detect_fvg(df, max_fvgs=5):
@@ -87,7 +114,8 @@ def detect_order_blocks(df, max_obs=4):
                     'Type': 'Bullish OB',
                     'Time': curr['Time'],
                     'High': round(float(curr['High']), 2),
-                    'Low': round(float(curr['Low']), 2)
+                    'Low': round(float(curr['Low']), 2),
+                    'Idx': i
                 })
         elif curr['Close'] > curr['Open'] and nxt['Close'] < nxt['Open']:
             if nxt['Close'] < curr['Low'] and (nxt['Open'] - nxt['Close']) > 1.5 * (curr['Close'] - curr['Open']):
@@ -95,7 +123,8 @@ def detect_order_blocks(df, max_obs=4):
                     'Type': 'Bearish OB',
                     'Time': curr['Time'],
                     'High': round(float(curr['High']), 2),
-                    'Low': round(float(curr['Low']), 2)
+                    'Low': round(float(curr['Low']), 2),
+                    'Idx': i
                 })
     return obs[-max_obs:]
 
@@ -104,12 +133,12 @@ def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2):
     last_price = float(df['Close'].iloc[-1])
     last_ema = float(df['EMA50'].iloc[-1])
     trend = "BULLISH 🟢" if last_price > last_ema else "BEARISH 🔴"
-    
+
     if not obs:
         return None, last_price, trend, "Koi strong Order Block detect nahi hua."
 
     latest_ob = obs[-1]
-    
+
     if latest_ob['Type'] == 'Bullish OB' and last_price > last_ema:
         entry = latest_ob['High']
         sl = round(latest_ob['Low'] * 0.999, 2)
@@ -142,6 +171,73 @@ def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2):
         'qty': qty
     }
     return plan, last_price, trend, None
+
+# 5. SMC Backtester Engine
+def run_smc_backtest(df, rr_target, capital, risk_pct):
+    trades = []
+    obs = detect_order_blocks(df, max_obs=100)
+    risk_amt = capital * (risk_pct / 100)
+
+    for ob in obs:
+        idx = ob['Idx']
+        if idx + 2 >= len(df):
+            continue
+        candle_close = float(df['Close'].iloc[idx + 1])
+        candle_ema = float(df['EMA50'].iloc[idx + 1])
+
+        if ob['Type'] == 'Bullish OB' and candle_close > candle_ema:
+            direction = "BUY 🟢"
+            entry = ob['High']
+            sl = round(ob['Low'] * 0.999, 2)
+            risk_pts = entry - sl
+            if risk_pts <= 0:
+                continue
+            target = round(entry + risk_pts * rr_target, 2)
+        elif ob['Type'] == 'Bearish OB' and candle_close < candle_ema:
+            direction = "SELL 🔴"
+            entry = ob['Low']
+            sl = round(ob['High'] * 1.001, 2)
+            risk_pts = sl - entry
+            if risk_pts <= 0:
+                continue
+            target = round(entry - risk_pts * rr_target, 2)
+        else:
+            continue
+
+        result = "OPEN ⏳"
+        pnl = 0.0
+        for j in range(idx + 2, len(df)):
+            hi = float(df['High'].iloc[j])
+            lo = float(df['Low'].iloc[j])
+            if "BUY" in direction:
+                if lo <= sl:
+                    result = "LOSS ❌"
+                    pnl = -risk_amt
+                    break
+                elif hi >= target:
+                    result = "WIN ✅"
+                    pnl = risk_amt * rr_target
+                    break
+            else:
+                if hi >= sl:
+                    result = "LOSS ❌"
+                    pnl = -risk_amt
+                    break
+                elif lo <= target:
+                    result = "WIN ✅"
+                    pnl = risk_amt * rr_target
+                    break
+
+        trades.append({
+            "Time": str(ob['Time'])[:16],
+            "Type": direction,
+            "Entry": entry,
+            "SL": sl,
+            f"Target (1:{rr_target})": target,
+            "Result": result,
+            "Est. P&L (₹)": round(pnl, 2)
+        })
+    return pd.DataFrame(trades)
 
 # --- SIDEBAR CONTROLS ---
 st.sidebar.title("⚙️ Pro Setup Controls")
@@ -178,12 +274,25 @@ if st.sidebar.button("🔄 Refresh Live Data", use_container_width=True):
 
 # --- MAIN NAVIGATION ---
 st.title("📈 SMC Pro Trader Terminal (NSE / BSE)")
-main_tab1, main_tab2 = st.tabs(["📊 Single Chart Analyzer", "🔍 Multi-Stock SMC Scanner"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📊 Single Chart",
+    "🔍 Multi-Stock Scanner",
+    "⏳ SMC Backtester",
+    "📰 Live News",
+    "🛡️ Risk & Exit Manager"
+])
+
+# Shared symbol selector state
+symbol_map = {
+    "Bank Nifty (^NSEBANK)": "^NSEBANK",
+    "Nifty 50 (^NSEI)": "^NSEI",
+    "Sensex (^BSESN)": "^BSESN"
+}
 
 # ==========================================
 # TAB 1: SINGLE CHART ANALYZER
 # ==========================================
-with main_tab1:
+with tab1:
     c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
     with c1:
         market_choice = st.selectbox(
@@ -197,12 +306,6 @@ with main_tab1:
     with c4:
         show_ema = st.checkbox("50 EMA Line", value=True)
 
-    symbol_map = {
-        "Bank Nifty (^NSEBANK)": "^NSEBANK",
-        "Nifty 50 (^NSEI)": "^NSEI",
-        "Sensex (^BSESN)": "^BSESN"
-    }
-
     if market_choice == "Custom NSE/BSE Stock":
         symbol = st.text_input("Stock Symbol dalein (e.g. RELIANCE.NS)", value="RELIANCE.NS").strip().upper()
     else:
@@ -213,6 +316,7 @@ with main_tab1:
 
     if df is None:
         st.error("Data fetch nahi ho paya. Symbol check karein.")
+        plan = None
     else:
         fvgs = detect_fvg(df)
         obs = detect_order_blocks(df)
@@ -282,7 +386,7 @@ with main_tab1:
 # ==========================================
 # TAB 2: MULTI-STOCK SMC SCANNER + AUTO ALERTS
 # ==========================================
-with main_tab2:
+with tab2:
     st.subheader(f"🔍 Live SMC Scanner ({interval} Timeframe)")
 
     col_w, col_f = st.columns([3, 1])
@@ -305,7 +409,7 @@ with main_tab2:
             for idx, sym in enumerate(selected_stocks):
                 status_text.text(f"Scanning {sym} ({idx + 1}/{len(selected_stocks)})...")
                 s_df = get_market_data(sym, period, interval)
-                
+
                 if s_df is not None and len(s_df) > 10:
                     s_fvgs = detect_fvg(s_df)
                     s_obs = detect_order_blocks(s_df)
@@ -319,7 +423,6 @@ with main_tab2:
 
                     fvg_confluence = "YES 🔥 (OB + FVG)" if has_fvg_conf else "No"
 
-                    # Auto-Send Telegram Alert Logic
                     if auto_send_tg and s_plan:
                         should_send = has_fvg_conf if only_ob_fvg else True
                         if should_send:
@@ -375,15 +478,4 @@ with main_tab2:
                     filtered_df = res_df
 
                 buy_cnt = len(res_df[res_df["Signal"].str.contains("BUY")])
-                sell_cnt = len(res_df[res_df["Signal"].str.contains("SELL")])
-                conf_cnt = len(res_df[res_df["Confluence"].str.contains("YES")])
-
-                s1, s2, s3 = st.columns(3)
-                s1.metric("🟢 Bullish Setups", buy_cnt)
-                s2.metric("🔴 Bearish Setups", sell_cnt)
-                s3.metric("🔥 High-Probability (OB + FVG)", conf_cnt)
-
-                if filtered_df.empty:
-                    st.info("Selected filter ke hisaab se abhi koi active setup nahi mila.")
-                else:
-                    st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+                sell_cnt = len(res_df)[res_df]
