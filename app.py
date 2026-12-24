@@ -122,7 +122,7 @@ def get_stock_news(symbol):
         return []
 
 # 2. Fair Value Gap (FVG) Detection
-def detect_fvg(df, max_fvgs=5):
+def detect_fvg(df, max_fvgs=4):
     fvgs = []
     for i in range(2, len(df)):
         if df['Low'].iloc[i] > df['High'].iloc[i-2]:
@@ -142,7 +142,7 @@ def detect_fvg(df, max_fvgs=5):
     return fvgs[-max_fvgs:]
 
 # 3. Order Block (OB) Detection
-def detect_order_blocks(df, max_obs=4):
+def detect_order_blocks(df, max_obs=3):
     obs = []
     for i in range(2, len(df) - 1):
         curr = df.iloc[i]
@@ -168,7 +168,7 @@ def detect_order_blocks(df, max_obs=4):
     return obs[-max_obs:]
 
 # 4. BOS & CHoCH Detection
-def detect_structure(df, swing_len=3, max_events=6):
+def detect_structure(df, swing_len=3, max_events=5):
     events = []
     if len(df) < swing_len * 2 + 5:
         return events
@@ -187,7 +187,6 @@ def detect_structure(df, swing_len=3, max_events=6):
     structure_trend = None
 
     for i in range(swing_len, len(df) - swing_len):
-        # Detect Swing High / Low at index i
         window_h = highs[i - swing_len: i + swing_len + 1]
         window_l = lows[i - swing_len: i + swing_len + 1]
 
@@ -201,16 +200,16 @@ def detect_structure(df, swing_len=3, max_events=6):
             last_sl_time = times[i]
             sl_broken = False
 
-        # Check breakout on candle i + swing_len
         check_idx = i + swing_len
         c_close = float(closes[check_idx])
         c_time = times[check_idx]
 
         if last_sh is not None and not sh_broken and c_close > last_sh:
-            label = "CHoCH 🟢" if structure_trend == "bearish" else "BOS 🟢"
-            color = "#00FFAA" if "CHoCH" in label else "#00BFFF"
+            label = "CHoCH" if structure_trend == "bearish" else "BOS"
+            color = "#00FFAA" if label == "CHoCH" else "#00BFFF"
             events.append({
                 "Label": label,
+                "Dir": "up",
                 "Start_Time": last_sh_time,
                 "Break_Time": c_time,
                 "Level": round(last_sh, 2),
@@ -220,10 +219,11 @@ def detect_structure(df, swing_len=3, max_events=6):
             sh_broken = True
 
         elif last_sl is not None and not sl_broken and c_close < last_sl:
-            label = "CHoCH 🔴" if structure_trend == "bullish" else "BOS 🔴"
-            color = "#FF3366" if "CHoCH" in label else "#FF8C00"
+            label = "CHoCH" if structure_trend == "bullish" else "BOS"
+            color = "#FF3366" if label == "CHoCH" else "#FF8C00"
             events.append({
                 "Label": label,
+                "Dir": "down",
                 "Start_Time": last_sl_time,
                 "Break_Time": c_time,
                 "Level": round(last_sl, 2),
@@ -368,6 +368,8 @@ with col_pd:
     period_options = ["1d", "5d", "1mo"] if interval in ["5m", "15m", "30m"] else ["1mo", "3mo", "6mo", "1y"]
     period = st.selectbox("Data Period", period_options, index=1 if len(period_options) > 1 else 0)
 
+chart_candles = st.sidebar.slider("Chart par Candles (Zoom)", min_value=30, max_value=150, value=65, step=5)
+
 # Auto-Refresh Control
 st.sidebar.markdown("---")
 st.sidebar.subheader("🔄 Live Auto-Refresh")
@@ -510,50 +512,82 @@ with tab1:
         else:
             st.warning(f"⏳ {wait_msg}")
 
-        # Plotly Candlestick Chart
+        # --- TRADINGVIEW STYLE CLEAN CHART (NO MARKET-CLOSED GAPS) ---
+        time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
+        live_df['Time_Str'] = pd.to_datetime(live_df['Time']).dt.strftime(time_fmt)
+        time_to_str = dict(zip(live_df['Time'], live_df['Time_Str']))
+
+        plot_df = live_df.tail(chart_candles).copy()
+        valid_times = set(plot_df['Time_Str'])
+        first_t = plot_df['Time_Str'].iloc[0]
+        last_t = plot_df['Time_Str'].iloc[-1]
+
         fig = go.Figure(data=[go.Candlestick(
-            x=live_df['Time'], open=live_df['Open'], high=live_df['High'],
-            low=live_df['Low'], close=live_df['Close'], name='Price'
+            x=plot_df['Time_Str'], open=plot_df['Open'], high=plot_df['High'],
+            low=plot_df['Low'], close=plot_df['Close'], name='Price',
+            increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
         )])
 
         if show_ema:
-            fig.add_trace(go.Scatter(x=live_df['Time'], y=live_df['EMA50'], line=dict(color='orange', width=1.5), name='50 EMA'))
-
-        last_time = live_df['Time'].iloc[-1]
+            fig.add_trace(go.Scatter(
+                x=plot_df['Time_Str'], y=plot_df['EMA50'],
+                line=dict(color='orange', width=1.5), name='50 EMA'
+            ))
 
         if show_fvg:
             for fvg in fvgs:
-                color = "rgba(0, 255, 100, 0.15)" if "Bullish" in fvg['Type'] else "rgba(255, 50, 50, 0.15)"
-                fig.add_shape(type="rect", x0=fvg['Time'], y0=fvg['Bottom'], x1=last_time, y1=fvg['Top'], fillcolor=color, line_width=0)
+                x0 = time_to_str.get(fvg['Time'], first_t)
+                if x0 not in valid_times:
+                    x0 = first_t
+                color = "rgba(0, 255, 100, 0.14)" if "Bullish" in fvg['Type'] else "rgba(255, 50, 50, 0.14)"
+                fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor=color, line_width=0)
 
         if show_ob:
             for ob in obs:
-                fill = "rgba(0, 150, 255, 0.25)" if "Bullish" in ob['Type'] else "rgba(255, 120, 0, 0.25)"
+                x0 = time_to_str.get(ob['Time'], first_t)
+                if x0 not in valid_times:
+                    x0 = first_t
+                fill = "rgba(0, 150, 255, 0.22)" if "Bullish" in ob['Type'] else "rgba(255, 120, 0, 0.22)"
                 border = "deepskyblue" if "Bullish" in ob['Type'] else "orangered"
-                fig.add_shape(type="rect", x0=ob['Time'], y0=ob['Low'], x1=last_time, y1=ob['High'], fillcolor=fill, line=dict(color=border, width=1.2))
+                fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor=fill, line=dict(color=border, width=1.2))
 
         if show_bos:
             for ev in struct_events:
+                b_t = time_to_str.get(ev['Break_Time'])
+                if b_t not in valid_times:
+                    continue
+                s_t = time_to_str.get(ev['Start_Time'], first_t)
+                if s_t not in valid_times:
+                    s_t = first_t
                 fig.add_shape(
                     type="line",
-                    x0=ev['Start_Time'], y0=ev['Level'],
-                    x1=ev['Break_Time'], y1=ev['Level'],
-                    line=dict(color=ev['Color'], width=1.5, dash="dot")
+                    x0=s_t, y0=ev['Level'],
+                    x1=b_t, y1=ev['Level'],
+                    line=dict(color=ev['Color'], width=1.2, dash="dot")
                 )
                 fig.add_annotation(
-                    x=ev['Break_Time'], y=ev['Level'],
+                    x=b_t, y=ev['Level'],
                     text=ev['Label'], showarrow=False,
-                    yshift=10 if "🟢" in ev['Label'] else -10,
-                    font=dict(color=ev['Color'], size=10)
+                    yshift=9 if ev['Dir'] == "up" else -9,
+                    font=dict(color=ev['Color'], size=9)
                 )
 
         if live_plan:
-            fig.add_hline(y=live_plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY: {live_plan['entry']}")
-            fig.add_hline(y=live_plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL: {live_plan['sl']}")
-            fig.add_hline(y=live_plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1: {live_plan['t1']}")
-            fig.add_hline(y=live_plan['t2'], line_dash="dot", line_color="#32CD32", annotation_text=f"T2: {live_plan['t2']}")
+            fig.add_hline(y=live_plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {live_plan['entry']}", annotation_position="top right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {live_plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1 {live_plan['t1']}", annotation_position="top right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['t2'], line_dash="dot", line_color="#32CD32", annotation_text=f"T2 {live_plan['t2']}", annotation_position="top right", annotation_font_size=10)
 
-        fig.update_layout(template="plotly_dark", xaxis_rangeslider_visible=False, height=600, margin=dict(l=20, r=20, t=30, b=20))
+        fig.update_layout(
+            template="plotly_dark",
+            xaxis_type="category",
+            xaxis=dict(nticks=6, showgrid=False),
+            yaxis=dict(side="right"),
+            xaxis_rangeslider_visible=False,
+            height=540,
+            margin=dict(l=10, r=10, t=25, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+        )
         st.plotly_chart(fig, use_container_width=True)
         return live_df, live_plan
 
@@ -788,7 +822,6 @@ with tab6:
     if "journal" not in st.session_state:
         st.session_state.journal = []
 
-    # Optional: Purani CSV upload karke restore karein
     uploaded_csv = st.file_uploader("Purana Trade Journal (CSV) load karein (Optional)", type=["csv"])
     if uploaded_csv is not None:
         try:
