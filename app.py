@@ -435,7 +435,7 @@ rr2 = st.sidebar.number_input("Target 2 (R:R)", min_value=1.5, value=3.0, step=0
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📲 Telegram Alerts")
- tg_token = st.sidebar.text_input("Bot Token", value=st.secrets.get("TG_TOKEN", ""), type="Password")
+tg_token = st.sidebar.text_input("Bot Token", value=st.secrets.get("TG_TOKEN", ""), type="password")
 tg_chat_id = st.sidebar.text_input("Chat ID", value=st.secrets.get("TG_CHAT_ID", ""))
 
 only_ob_fvg = st.sidebar.checkbox("Sirf High-Prob (OB + FVG)", value=True)
