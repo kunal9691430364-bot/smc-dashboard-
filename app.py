@@ -424,7 +424,7 @@ with col_pd:
 chart_candles = st.sidebar.slider("Chart Zoom (Candles)", 30, 150, 65, 5)
 enable_auto_refresh = st.sidebar.toggle("🔄 Auto-Refresh", value=False)
 refresh_min = st.sidebar.selectbox("Refresh Interval", [1, 3, 5], index=0, format_func=lambda x: f"Har {x} min")
-refresh_sec = refresh_min * 60 if enable_auto_refresh else None
+refresh_sec = reftg_tokenresh_min * 60 if enable_auto_refresh else None
 
 st.sidebar.markdown("---")
 use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
@@ -435,8 +435,9 @@ rr2 = st.sidebar.number_input("Target 2 (R:R)", min_value=1.5, value=3.0, step=0
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📲 Telegram Alerts")
-tg_token = st.sidebar.text_input("Bot Token", type="password")
-tg_chat_id = st.sidebar.text_input("Chat ID")
+ tg_token = st.sidebar.text_input("Bot Token", value=st.secrets.get("TG_TOKEN", ""), type="Password")
+tg_chat_id = st.sidebar.text_input("Chat ID", value=st.secrets.get("TG_CHAT_ID", ""))
+
 only_ob_fvg = st.sidebar.checkbox("Sirf High-Prob (OB + FVG)", value=True)
 
 if st.sidebar.button("🔔 Test Telegram", use_container_width=True):
