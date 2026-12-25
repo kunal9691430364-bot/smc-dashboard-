@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 import pandas as pd
 import plotly.graph_objects as go
@@ -505,9 +506,10 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
-    "🔥 Market & Heatmap",
-    "📊 Chart & Paper Trade",
+tab_home, tab_chart, tab_tv, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
+    "🔥 Market",
+    "📊 SMC Chart",
+    "📺 TradingView",
     "🔍 Scanner",
     "⏳ Backtest",
     "🛡️ Risk",
@@ -649,7 +651,7 @@ with tab_home:
                 st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}")
 
 # ==========================================
-# TAB 2: CHART + ICT/VP + AI RATING + 1-CLICK PAPER TRADING
+# TAB 2: SMC CHART + ICT/VP + AI RATING + 1-CLICK PAPER TRADING
 # ==========================================
 with tab_chart:
     c1, c2 = st.columns([2, 3])
@@ -866,7 +868,59 @@ with tab_chart:
         df, plan = render_live_chart()
 
 # ==========================================
-# TAB 3: MULTI-MARKET SCANNER
+# TAB 3: TRADINGVIEW LIVE CHART WIDGET
+# ==========================================
+with tab_tv:
+    st.subheader("📺 TradingView Live Real-Time Chart")
+    tv_symbols = {
+        "Bitcoin (BTCUSDT)": "BINANCE:BTCUSDT",
+        "Ethereum (ETHUSDT)": "BINANCE:ETHUSDT",
+        "Solana (SOLUSDT)": "BINANCE:SOLUSDT",
+        "Sensex (BSE:SENSEX)": "BSE:SENSEX",
+        "Reliance (BSE:RELIANCE)": "BSE:RELIANCE",
+        "HDFC Bank (BSE:HDFCBANK)": "BSE:HDFCBANK",
+        "TCS (BSE:TCS)": "BSE:TCS",
+        "Infosys (BSE:INFY)": "BSE:INFY",
+        "SBI (BSE:SBIN)": "BSE:SBIN",
+        "Custom Symbol": "CUSTOM"
+    }
+    tv_c1, tv_c2 = st.columns([2, 1])
+    with tv_c1:
+        tv_choice = st.selectbox("TradingView Symbol", list(tv_symbols.keys()), index=0)
+    with tv_c2:
+        tv_tf = st.selectbox("TV Timeframe", ["1", "5", "15", "30", "60", "D", "W"], index=2)
+
+    if tv_symbols[tv_choice] == "CUSTOM":
+        tv_sym = st.text_input("TradingView Symbol (e.g. BINANCE:XRPUSDT, BSE:TATAMOTORS)", value="BINANCE:BTCUSDT").strip().upper()
+    else:
+        tv_sym = tv_symbols[tv_choice]
+
+    tv_html = f"""
+    <div class="tradingview-widget-container" style="height:600px;width:100%">
+      <div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>
+      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
+      {{
+        "autosize": true,
+        "symbol": "{tv_sym}",
+        "interval": "{tv_tf}",
+        "timezone": "Asia/Kolkata",
+        "theme": "dark",
+        "style": "1",
+        "locale": "en",
+        "backgroundColor": "#090c12",
+        "gridColor": "rgba(31, 41, 55, 0.4)",
+        "allow_symbol_change": true,
+        "hide_side_toolbar": false,
+        "calendar": false,
+        "support_host": "https://www.tradingview.com"
+      }}
+      </script>
+    </div>
+    """
+    components.html(tv_html, height=610)
+
+# ==========================================
+# TAB 4: MULTI-MARKET SCANNER
 # ==========================================
 with tab_scan:
     st.subheader(f"🔍 Multi-Market SMC Scanner ({interval})")
@@ -907,7 +961,7 @@ with tab_scan:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 4: BACKTESTER
+# TAB 5: BACKTESTER
 # ==========================================
 with tab_bt:
     st.subheader(f"⏳ SMC Backtester — {symbol} ({interval})")
@@ -926,7 +980,7 @@ with tab_bt:
             st.dataframe(bt_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 5: RISK & EXIT MANAGER
+# TAB 6: RISK & EXIT MANAGER
 # ==========================================
 with tab_risk:
     st.subheader("🛡️ Risk & Partial Exit Manager")
@@ -946,7 +1000,7 @@ with tab_risk:
         st.info(f"**T1 ({curr_sym}{t1_p}):** 50% Book ({t_q//2} qty) → SL to Entry\n\n**T2 ({curr_sym}{t2_p}):** Exit rest ({t_q - t_q//2} qty)")
 
 # ==========================================
-# TAB 6: PRO TRADING JOURNAL (LOCAL + CSV)
+# TAB 7: PRO TRADING JOURNAL (LOCAL + CSV)
 # ==========================================
 with tab_journal:
     with st.expander("➕ Manual Trade Add / CSV Restore", expanded=len(st.session_state.journal) == 0):
@@ -1039,10 +1093,10 @@ with tab_journal:
             st.session_state.journal = []
             st.rerun()
     else:
-        st.info("Abhi journal khali hai. Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
+        st.info("Abhi journal khali hai. SMC Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
 
 # ==========================================
-# TAB 7: LIVE MARKET NEWS
+# TAB 8: LIVE MARKET NEWS
 # ==========================================
 with tab_news:
     st.subheader("📰 Live Market & Crypto News")
