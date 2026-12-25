@@ -29,10 +29,11 @@ if "paper_positions" not in st.session_state:
 if "paper_cash_pnl" not in st.session_state:
     st.session_state.paper_cash_pnl = 0.0
 
-# --- CUSTOM DARK NEON CSS ---
+# --- CUSTOM DARK NEON CSS (FULL-WIDTH CHART OPTIMIZED) ---
 st.markdown("""
 <style>
     .stApp { background-color: #090c12; color: #e6edf3; }
+    .block-container { padding-top: 1rem; padding-left: 0.7rem; padding-right: 0.7rem; max-width: 100%; }
     section[data-testid="stSidebar"] { background-color: #0d111a; border-right: 1px solid #1f2937; }
     .ob-card-bull {
         background: linear-gradient(145deg, #0b1915 0%, #0d131a 100%);
@@ -124,6 +125,29 @@ def get_currency(symbol):
 def get_greeting():
     hr = datetime.now().hour
     return "Good morning" if hr < 12 else ("Good afternoon" if hr < 17 else "Good evening")
+
+def map_to_tv_symbol(sym):
+    mapping = {
+        "^BSESN": "BSE:SENSEX",
+        "^NSEI": "BSE:SENSEX",
+        "^NSEBANK": "BSE:HDFCBANK",
+        "BTC-USD": "BINANCE:BTCUSDT",
+        "ETH-USD": "BINANCE:ETHUSDT",
+        "SOL-USD": "BINANCE:SOLUSDT",
+        "BNB-USD": "BINANCE:BNBUSDT",
+        "XRP-USD": "BINANCE:XRPUSDT",
+        "ADA-USD": "BINANCE:ADAUSDT"
+    }
+    if sym in mapping:
+        return mapping[sym]
+    if sym.endswith(".NS") or sym.endswith(".BO"):
+        return f"BSE:{sym.split('.')[0]}"
+    if sym.endswith("-USD"):
+        return f"BINANCE:{sym.replace('-USD', 'USDT')}"
+    return sym
+
+def map_to_tv_interval(tf):
+    return {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "1d": "D"}.get(tf, "15")
 
 # --- TELEGRAM ALERTS ---
 def send_telegram_alert(bot_token, chat_id, message):
@@ -468,6 +492,7 @@ with col_pd:
     period = st.selectbox("Data Period", period_options, index=1 if len(period_options) > 1 else 0)
 
 chart_candles = st.sidebar.slider("Chart Zoom (Candles)", 30, 150, 65, 5)
+chart_height = st.sidebar.slider("📏 Chart Height (px)", 500, 950, 720, 30)
 enable_auto_refresh = st.sidebar.toggle("🔄 Auto-Refresh", value=False)
 refresh_min = st.sidebar.selectbox("Refresh Interval", [1, 3, 5], index=0, format_func=lambda x: f"Har {x} min")
 refresh_sec = refresh_min * 60 if enable_auto_refresh else None
@@ -495,21 +520,20 @@ if st.sidebar.button("🔄 Refresh Data", use_container_width=True):
 # --- TOP HEADER ---
 virtual_equity = capital + st.session_state.paper_cash_pnl
 st.markdown(f"""
-<div style="display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; border-bottom:1px solid #1f2937; margin-bottom:15px;">
+<div style="display:flex; justify-content:space-between; align-items:center; padding-bottom:8px; border-bottom:1px solid #1f2937; margin-bottom:12px;">
     <div>
-        <div style="font-size:22px; font-weight:800; letter-spacing:-0.5px;">⚡ OrderBlock <span style="color:#818cf8;">Pro</span></div>
+        <div style="font-size:21px; font-weight:800; letter-spacing:-0.5px;">⚡ OrderBlock <span style="color:#818cf8;">Pro</span></div>
         <div class="muted">{get_greeting()}, Kunal • Paper Equity: <b style="color:#34d399;">₹{virtual_equity:,.0f}</b></div>
     </div>
-    <div style="background:linear-gradient(90deg,#6366f1,#8b5cf6); color:white; padding:6px 14px; border-radius:20px; font-size:12px; font-weight:700;">
+    <div style="background:linear-gradient(90deg,#6366f1,#8b5cf6); color:white; padding:5px 12px; border-radius:20px; font-size:12px; font-weight:700;">
         ● LIVE
     </div>
 </div>
 """, unsafe_allow_html=True)
 
-tab_home, tab_chart, tab_tv, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
+tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
     "🔥 Market",
-    "📊 SMC Chart",
-    "📺 TradingView",
+    "📊 Chart & Paper Trade",
     "🔍 Scanner",
     "⏳ Backtest",
     "🛡️ Risk",
@@ -651,13 +675,54 @@ with tab_home:
                 st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}")
 
 # ==========================================
-# TAB 2: SMC CHART + ICT/VP + AI RATING + 1-CLICK PAPER TRADING
+# TAB 2: SMC CHART / TRADINGVIEW LIVE + PAPER TRADING
 # ==========================================
 with tab_chart:
-    c1, c2 = st.columns([2, 3])
-    with c1:
-        market_choice = st.selectbox("Market / Stock / Crypto", list(symbol_map.keys()) + ["Custom Symbol"])
-    with c2:
+    sw1, sw2 = st.columns([2, 2])
+    with sw1:
+        chart_mode = st.radio("Chart Mode", ["📊 SMC Pro Chart", "📺 TradingView Live"], horizontal=True, label_visibility="collapsed")
+    with sw2:
+        market_choice = st.selectbox("Market / Stock / Crypto", list(symbol_map.keys()) + ["Custom Symbol"], label_visibility="collapsed")
+
+    symbol = st.text_input("Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
+    curr_sym = get_currency(symbol)
+
+    if chart_mode == "📺 TradingView Live":
+        tv_c1, tv_c2 = st.columns([3, 1])
+        with tv_c1:
+            tv_sym = st.text_input("TradingView Symbol", value=map_to_tv_symbol(symbol), label_visibility="collapsed").strip().upper()
+        with tv_c2:
+            show_tv_tools = st.checkbox("✏️ Drawing Tools", value=False)
+
+        tv_tf = map_to_tv_interval(interval)
+        hide_toolbar_js = "false" if show_tv_tools else "true"
+        tv_html = f"""
+        <div class="tradingview-widget-container" style="height:{chart_height}px;width:100%">
+          <div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>
+          <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
+          {{
+            "autosize": true,
+            "symbol": "{tv_sym}",
+            "interval": "{tv_tf}",
+            "timezone": "Asia/Kolkata",
+            "theme": "dark",
+            "style": "1",
+            "locale": "en",
+            "backgroundColor": "#090c12",
+            "gridColor": "rgba(31, 41, 55, 0.35)",
+            "allow_symbol_change": true,
+            "hide_side_toolbar": {hide_toolbar_js},
+            "calendar": false,
+            "support_host": "https://www.tradingview.com"
+          }}
+          </script>
+        </div>
+        """
+        components.html(tv_html, height=chart_height + 10)
+        df = get_market_data(symbol, period, interval)
+        plan = generate_trade_plan(df, detect_order_blocks(df), capital, risk_pct, rr1, rr2, use_conf_filter)[0] if df is not None else None
+
+    else:
         t1, t2, t3, t4, t5, t6 = st.columns(6)
         show_ob = t1.checkbox("OB", value=True)
         show_fvg = t2.checkbox("FVG", value=True)
@@ -666,261 +731,206 @@ with tab_chart:
         show_orb = t5.checkbox("ORB", value=True)
         show_vp = t6.checkbox("VolP", value=True)
 
-    symbol = st.text_input("Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
-    curr_sym = get_currency(symbol)
+        def render_live_chart():
+            live_df = get_market_data(symbol, period, interval)
+            if live_df is None:
+                st.error("Data fetch nahi ho paya.")
+                return None, None
 
-    def render_live_chart():
-        live_df = get_market_data(symbol, period, interval)
-        if live_df is None:
-            st.error("Data fetch nahi ho paya.")
-            return None, None
+            fvgs = detect_fvg(live_df)
+            obs = detect_order_blocks(live_df)
+            struct_events = detect_structure(live_df)
+            sweeps = detect_liquidity_sweeps(live_df)
+            orb = detect_nse_orb(live_df, symbol, interval)
+            live_plan, last_price, trend, last_rsi, wait_msg = generate_trade_plan(live_df, obs, capital, risk_pct, rr1, rr2, use_conf_filter)
+            mtf = get_mtf_trends(symbol)
+            ai_score, ai_grade, ai_color, ai_reasons = compute_ai_setup_rating(live_plan, mtf, fvgs, struct_events, sweeps, last_rsi)
 
-        fvgs = detect_fvg(live_df)
-        obs = detect_order_blocks(live_df)
-        struct_events = detect_structure(live_df)
-        sweeps = detect_liquidity_sweeps(live_df)
-        orb = detect_nse_orb(live_df, symbol, interval)
-        live_plan, last_price, trend, last_rsi, wait_msg = generate_trade_plan(live_df, obs, capital, risk_pct, rr1, rr2, use_conf_filter)
-        mtf = get_mtf_trends(symbol)
-        ai_score, ai_grade, ai_color, ai_reasons = compute_ai_setup_rating(live_plan, mtf, fvgs, struct_events, sweeps, last_rsi)
-
-        st.markdown(f"""
-        <div class="ai-box">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <div><b>🤖 AI Setup Rating:</b> <span style="color:{ai_color}; font-weight:800; font-size:15px;">{ai_grade}</span></div>
-                <div style="font-size:18px; font-weight:800; color:{ai_color};">{ai_score}%</div>
+            st.markdown(f"""
+            <div class="ai-box">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <div><b>🤖 AI Setup Rating:</b> <span style="color:{ai_color}; font-weight:800; font-size:15px;">{ai_grade}</span></div>
+                    <div style="font-size:18px; font-weight:800; color:{ai_color};">{ai_score}%</div>
+                </div>
+                <div class="muted" style="margin-top:4px;">{' • '.join(ai_reasons)}</div>
             </div>
-            <div class="muted" style="margin-top:4px;">{' • '.join(ai_reasons)}</div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
 
-        m1, m2, m3, m4 = st.columns(4)
-        prev_close = float(live_df['Close'].iloc[-2]) if len(live_df) > 1 else last_price
-        m1.metric("Price", f"{curr_sym}{last_price:,.2f}", f"{last_price - prev_close:+.2f}")
-        m2.metric(f"{interval} Trend", trend)
-        m3.metric("RSI (14)", f"{last_rsi}")
-        m4.metric("Signal", live_plan['direction'] if live_plan else "WAIT ⏳")
+            m1, m2, m3, m4 = st.columns(4)
+            prev_close = float(live_df['Close'].iloc[-2]) if len(live_df) > 1 else last_price
+            m1.metric("Price", f"{curr_sym}{last_price:,.2f}", f"{last_price - prev_close:+.2f}")
+            m2.metric(f"{interval} Trend", trend)
+            m3.metric("RSI (14)", f"{last_rsi}")
+            m4.metric("Signal", live_plan['direction'] if live_plan else "WAIT ⏳")
 
-        st.caption(f"📊 **1H:** {mtf.get('1H Trend')}  |  📅 **1D:** {mtf.get('1D Trend')}  |  🕒 {datetime.now().strftime('%H:%M:%S')}")
+            st.caption(f"📊 **1H:** {mtf.get('1H Trend')}  |  📅 **1D:** {mtf.get('1D Trend')}  |  🕒 {datetime.now().strftime('%H:%M:%S')}")
 
-        if live_plan:
-            col_b1, col_b2 = st.columns([4, 1])
-            with col_b1:
-                st.success(f"**{live_plan['ob_type']}:** Entry `{curr_sym}{live_plan['entry']}` | SL `{curr_sym}{live_plan['sl']}` | T1 `{curr_sym}{live_plan['t1']}` | T2 `{curr_sym}{live_plan['t2']}` | Qty `{live_plan['qty']}`")
-            with col_b2:
-                if st.button("📲 Telegram", use_container_width=True):
-                    msg = f"🚨 *{symbol}* ({interval}) | AI: {ai_grade} ({ai_score}%)\n{live_plan['direction']}\nEntry: {curr_sym}{live_plan['entry']} | SL: {curr_sym}{live_plan['sl']}\nT1: {curr_sym}{live_plan['t1']} | T2: {curr_sym}{live_plan['t2']}"
-                    ok, res = send_telegram_alert(tg_token, tg_chat_id, msg)
-                    st.toast("Sent!" if ok else res)
+            if live_plan:
+                col_b1, col_b2 = st.columns([4, 1])
+                with col_b1:
+                    st.success(f"**{live_plan['ob_type']}:** Entry `{curr_sym}{live_plan['entry']}` | SL `{curr_sym}{live_plan['sl']}` | T1 `{curr_sym}{live_plan['t1']}` | T2 `{curr_sym}{live_plan['t2']}` | Qty `{live_plan['qty']}`")
+                with col_b2:
+                    if st.button("📲 Telegram", use_container_width=True):
+                        msg = f"🚨 *{symbol}* ({interval}) | AI: {ai_grade} ({ai_score}%)\n{live_plan['direction']}\nEntry: {curr_sym}{live_plan['entry']} | SL: {curr_sym}{live_plan['sl']}\nT1: {curr_sym}{live_plan['t1']} | T2: {curr_sym}{live_plan['t2']}"
+                        ok, res = send_telegram_alert(tg_token, tg_chat_id, msg)
+                        st.toast("Sent!" if ok else res)
+            else:
+                st.warning(f"⏳ {wait_msg}")
+
+            # --- 1-CLICK LIVE PAPER TRADING BAR ---
+            p1, p2, p3 = st.columns([1, 1, 1])
+            default_p_qty = live_plan['qty'] if (live_plan and live_plan['qty'] > 0) else 10
+            p_qty = p1.number_input("Paper Qty", min_value=1, value=int(default_p_qty), step=1, label_visibility="collapsed")
+            if p2.button(f"🟢 Paper BUY @ {curr_sym}{last_price:,.2f}", use_container_width=True):
+                st.session_state.paper_positions.append({
+                    "id": f"{symbol}_{datetime.now().strftime('%H%M%S')}",
+                    "Symbol": symbol, "Direction": "Long", "Entry": round(last_price, 2),
+                    "Qty": int(p_qty), "Time": datetime.now().strftime("%d %b %H:%M")
+                })
+                st.toast(f"Paper BUY executed: {symbol} x {p_qty}")
+                st.rerun()
+            if p3.button(f"🔴 Paper SELL @ {curr_sym}{last_price:,.2f}", use_container_width=True):
+                st.session_state.paper_positions.append({
+                    "id": f"{symbol}_{datetime.now().strftime('%H%M%S')}",
+                    "Symbol": symbol, "Direction": "Short", "Entry": round(last_price, 2),
+                    "Qty": int(p_qty), "Time": datetime.now().strftime("%d %b %H:%M")
+                })
+                st.toast(f"Paper SELL executed: {symbol} x {p_qty}")
+                st.rerun()
+
+            if st.session_state.paper_positions:
+                st.markdown("##### 🎮 Active Paper Positions")
+                for idx_p, pos in enumerate(list(st.session_state.paper_positions)):
+                    if pos["Symbol"] == symbol:
+                        curr_p = last_price
+                    else:
+                        tmp_df = get_market_data(pos["Symbol"], "1d", "15m")
+                        curr_p = float(tmp_df['Close'].iloc[-1]) if tmp_df is not None else pos["Entry"]
+                    run_pnl = (curr_p - pos["Entry"]) * pos["Qty"] if pos["Direction"] == "Long" else (pos["Entry"] - curr_p) * pos["Qty"]
+                    pcs = get_currency(pos["Symbol"])
+                    pc1, pc2 = st.columns([4, 1])
+                    with pc1:
+                        cls = "green-txt" if run_pnl >= 0 else "red-txt"
+                        b = '<span class="badge-bull">Long</span>' if pos["Direction"] == "Long" else '<span class="badge-bear">Short</span>'
+                        st.markdown(f"""
+                        <div class="journal-row">
+                            <div><b>{pos['Symbol']}</b> {b} <span class="muted">• Qty {pos['Qty']} @ {pcs}{pos['Entry']}</span></div>
+                            <div class="{cls}">LTP {pcs}{curr_p:,.2f} | {pcs}{run_pnl:+,.2f}</div>
+                        </div>""", unsafe_allow_html=True)
+                    with pc2:
+                        if st.button("❌ Close", key=f"close_{pos['id']}_{idx_p}", use_container_width=True):
+                            closed_trade = {
+                                "Date": datetime.now().strftime("%d %b %H:%M"),
+                                "Symbol": pos["Symbol"], "Direction": pos["Direction"],
+                                "Qty": pos["Qty"], "Entry": pos["Entry"],
+                                "Exit": round(curr_p, 2), "Fees": 0.0, "P&L": round(run_pnl, 2)
+                            }
+                            st.session_state.journal.append(closed_trade)
+                            st.session_state.paper_cash_pnl += round(run_pnl, 2)
+                            st.session_state.paper_positions.pop(idx_p)
+                            st.toast("Trade Closed & Saved to Journal!")
+                            st.rerun()
+
+            # --- LARGE FULL-WIDTH SMC CHART ---
+            time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
+            live_df['Time_Str'] = pd.to_datetime(live_df['Time']).dt.strftime(time_fmt)
+            time_to_str = dict(zip(live_df['Time'], live_df['Time_Str']))
+
+            plot_df = live_df.tail(chart_candles).copy()
+            valid_times = set(plot_df['Time_Str'])
+            first_t, last_t = plot_df['Time_Str'].iloc[0], plot_df['Time_Str'].iloc[-1]
+
+            fig = go.Figure(data=[go.Candlestick(
+                x=plot_df['Time_Str'], open=plot_df['Open'], high=plot_df['High'],
+                low=plot_df['Low'], close=plot_df['Close'], name='Price',
+                increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
+            )])
+            fig.add_trace(go.Scatter(x=plot_df['Time_Str'], y=plot_df['EMA50'], line=dict(color='orange', width=1.4), name='50 EMA'))
+
+            vp_max = 1
+            if show_vp:
+                centers, vals, poc = calculate_volume_profile(plot_df)
+                if centers and max(vals) > 0:
+                    vp_max = max(vals)
+                    fig.add_trace(go.Bar(
+                        x=vals, y=centers, orientation='h', xaxis='x2', name='Vol Profile',
+                        marker=dict(color='rgba(99, 102, 241, 0.22)'), showlegend=False
+                    ))
+                    fig.add_hline(y=poc, line_dash="dot", line_color="#eab308", annotation_text=f"POC {poc}", annotation_position="top left", annotation_font_size=9)
+
+            if show_fvg:
+                for fvg in fvgs:
+                    x0 = time_to_str.get(fvg['Time'], first_t)
+                    if x0 not in valid_times:
+                        x0 = first_t
+                    fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor="rgba(0,255,100,0.14)" if "Bullish" in fvg['Type'] else "rgba(255,50,50,0.14)", line_width=0)
+
+            if show_ob:
+                for ob in obs:
+                    x0 = time_to_str.get(ob['Time'], first_t)
+                    if x0 not in valid_times:
+                        x0 = first_t
+                    fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor="rgba(0,150,255,0.22)" if "Bullish" in ob['Type'] else "rgba(255,120,0,0.22)", line=dict(color="deepskyblue" if "Bullish" in ob['Type'] else "orangered", width=1.2))
+
+            if show_bos:
+                for ev in struct_events:
+                    b_t = time_to_str.get(ev['Break_Time'])
+                    if b_t not in valid_times:
+                        continue
+                    s_t = time_to_str.get(ev['Start_Time'], first_t)
+                    if s_t not in valid_times:
+                        s_t = first_t
+                    fig.add_shape(type="line", x0=s_t, y0=ev['Level'], x1=b_t, y1=ev['Level'], line=dict(color=ev['Color'], width=1.2, dash="dot"))
+                    fig.add_annotation(x=b_t, y=ev['Level'], text=ev['Label'], showarrow=False, yshift=9 if ev['Dir'] == "up" else -9, font=dict(color=ev['Color'], size=9))
+
+            if show_liq:
+                for sw in sweeps:
+                    sw_t = time_to_str.get(sw['Time'])
+                    if sw_t in valid_times:
+                        fig.add_annotation(
+                            x=sw_t, y=sw['Price'],
+                            text="💧SSL" if sw['Dir'] == "up" else "💧BSL",
+                            showarrow=False, yshift=-12 if sw['Dir'] == "up" else 12,
+                            font=dict(color="#38bdf8" if sw['Dir'] == "up" else "#fb7185", size=9)
+                        )
+
+            if show_orb and orb:
+                orb_x0 = time_to_str.get(orb['Start_Time'], first_t)
+                if orb_x0 not in valid_times:
+                    orb_x0 = first_t
+                fig.add_shape(type="rect", x0=orb_x0, y0=orb['Low'], x1=last_t, y1=orb['High'], fillcolor="rgba(168, 85, 247, 0.08)", line=dict(color="#a855f7", width=1, dash="dash"))
+                fig.add_annotation(x=last_t, y=orb['High'], text=f"ORB H {orb['High']}", showarrow=False, xshift=-30, yshift=8, font=dict(color="#c084fc", size=9))
+                fig.add_annotation(x=last_t, y=orb['Low'], text=f"ORB L {orb['Low']}", showarrow=False, xshift=-30, yshift=-8, font=dict(color="#c084fc", size=9))
+
+            if live_plan:
+                fig.add_hline(y=live_plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {live_plan['entry']}", annotation_position="top right", annotation_font_size=10)
+                fig.add_hline(y=live_plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {live_plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
+                fig.add_hline(y=live_plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1 {live_plan['t1']}", annotation_position="top right", annotation_font_size=10)
+                fig.add_hline(y=live_plan['t2'], line_dash="dot", line_color="#32CD32", annotation_text=f"T2 {live_plan['t2']}", annotation_position="top right", annotation_font_size=10)
+
+            fig.update_layout(
+                template="plotly_dark", paper_bgcolor="#090c12", plot_bgcolor="#0e131d",
+                xaxis_type="category", xaxis=dict(nticks=6, showgrid=False),
+                xaxis2=dict(overlaying='x', side='top', showgrid=False, visible=False, range=[0, vp_max * 4.5]),
+                yaxis=dict(side="right"), xaxis_rangeslider_visible=False,
+                height=chart_height, margin=dict(l=5, r=5, t=20, b=15),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            return live_df, live_plan
+
+        if enable_auto_refresh and hasattr(st, "fragment"):
+            @st.fragment(run_every=refresh_sec)
+            def auto_chart_wrapper():
+                render_live_chart()
+            auto_chart_wrapper()
+            df = get_market_data(symbol, period, interval)
+            plan = generate_trade_plan(df, detect_order_blocks(df), capital, risk_pct, rr1, rr2, use_conf_filter)[0] if df is not None else None
         else:
-            st.warning(f"⏳ {wait_msg}")
-
-        # --- 1-CLICK LIVE PAPER TRADING BAR ---
-        p1, p2, p3 = st.columns([1, 1, 1])
-        default_p_qty = live_plan['qty'] if (live_plan and live_plan['qty'] > 0) else 10
-        p_qty = p1.number_input("Paper Qty", min_value=1, value=int(default_p_qty), step=1, label_visibility="collapsed")
-        if p2.button(f"🟢 Paper BUY @ {curr_sym}{last_price:,.2f}", use_container_width=True):
-            st.session_state.paper_positions.append({
-                "id": f"{symbol}_{datetime.now().strftime('%H%M%S')}",
-                "Symbol": symbol, "Direction": "Long", "Entry": round(last_price, 2),
-                "Qty": int(p_qty), "Time": datetime.now().strftime("%d %b %H:%M")
-            })
-            st.toast(f"Paper BUY executed: {symbol} x {p_qty}")
-            st.rerun()
-        if p3.button(f"🔴 Paper SELL @ {curr_sym}{last_price:,.2f}", use_container_width=True):
-            st.session_state.paper_positions.append({
-                "id": f"{symbol}_{datetime.now().strftime('%H%M%S')}",
-                "Symbol": symbol, "Direction": "Short", "Entry": round(last_price, 2),
-                "Qty": int(p_qty), "Time": datetime.now().strftime("%d %b %H:%M")
-            })
-            st.toast(f"Paper SELL executed: {symbol} x {p_qty}")
-            st.rerun()
-
-        if st.session_state.paper_positions:
-            st.markdown("##### 🎮 Active Paper Positions")
-            for idx_p, pos in enumerate(list(st.session_state.paper_positions)):
-                if pos["Symbol"] == symbol:
-                    curr_p = last_price
-                else:
-                    tmp_df = get_market_data(pos["Symbol"], "1d", "15m")
-                    curr_p = float(tmp_df['Close'].iloc[-1]) if tmp_df is not None else pos["Entry"]
-                run_pnl = (curr_p - pos["Entry"]) * pos["Qty"] if pos["Direction"] == "Long" else (pos["Entry"] - curr_p) * pos["Qty"]
-                pcs = get_currency(pos["Symbol"])
-                pc1, pc2 = st.columns([4, 1])
-                with pc1:
-                    cls = "green-txt" if run_pnl >= 0 else "red-txt"
-                    b = '<span class="badge-bull">Long</span>' if pos["Direction"] == "Long" else '<span class="badge-bear">Short</span>'
-                    st.markdown(f"""
-                    <div class="journal-row">
-                        <div><b>{pos['Symbol']}</b> {b} <span class="muted">• Qty {pos['Qty']} @ {pcs}{pos['Entry']}</span></div>
-                        <div class="{cls}">LTP {pcs}{curr_p:,.2f} | {pcs}{run_pnl:+,.2f}</div>
-                    </div>""", unsafe_allow_html=True)
-                with pc2:
-                    if st.button("❌ Close", key=f"close_{pos['id']}_{idx_p}", use_container_width=True):
-                        closed_trade = {
-                            "Date": datetime.now().strftime("%d %b %H:%M"),
-                            "Symbol": pos["Symbol"], "Direction": pos["Direction"],
-                            "Qty": pos["Qty"], "Entry": pos["Entry"],
-                            "Exit": round(curr_p, 2), "Fees": 0.0, "P&L": round(run_pnl, 2)
-                        }
-                        st.session_state.journal.append(closed_trade)
-                        st.session_state.paper_cash_pnl += round(run_pnl, 2)
-                        st.session_state.paper_positions.pop(idx_p)
-                        st.toast("Trade Closed & Saved to Journal!")
-                        st.rerun()
-
-        # --- CLEAN TRADINGVIEW CHART + VOLUME PROFILE + ICT + ORB ---
-        time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
-        live_df['Time_Str'] = pd.to_datetime(live_df['Time']).dt.strftime(time_fmt)
-        time_to_str = dict(zip(live_df['Time'], live_df['Time_Str']))
-
-        plot_df = live_df.tail(chart_candles).copy()
-        valid_times = set(plot_df['Time_Str'])
-        first_t, last_t = plot_df['Time_Str'].iloc[0], plot_df['Time_Str'].iloc[-1]
-
-        fig = go.Figure(data=[go.Candlestick(
-            x=plot_df['Time_Str'], open=plot_df['Open'], high=plot_df['High'],
-            low=plot_df['Low'], close=plot_df['Close'], name='Price',
-            increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
-        )])
-        fig.add_trace(go.Scatter(x=plot_df['Time_Str'], y=plot_df['EMA50'], line=dict(color='orange', width=1.4), name='50 EMA'))
-
-        vp_max = 1
-        if show_vp:
-            centers, vals, poc = calculate_volume_profile(plot_df)
-            if centers and max(vals) > 0:
-                vp_max = max(vals)
-                fig.add_trace(go.Bar(
-                    x=vals, y=centers, orientation='h', xaxis='x2', name='Vol Profile',
-                    marker=dict(color='rgba(99, 102, 241, 0.22)'), showlegend=False
-                ))
-                fig.add_hline(y=poc, line_dash="dot", line_color="#eab308", annotation_text=f"POC {poc}", annotation_position="top left", annotation_font_size=9)
-
-        if show_fvg:
-            for fvg in fvgs:
-                x0 = time_to_str.get(fvg['Time'], first_t)
-                if x0 not in valid_times:
-                    x0 = first_t
-                fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor="rgba(0,255,100,0.14)" if "Bullish" in fvg['Type'] else "rgba(255,50,50,0.14)", line_width=0)
-
-        if show_ob:
-            for ob in obs:
-                x0 = time_to_str.get(ob['Time'], first_t)
-                if x0 not in valid_times:
-                    x0 = first_t
-                fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor="rgba(0,150,255,0.22)" if "Bullish" in ob['Type'] else "rgba(255,120,0,0.22)", line=dict(color="deepskyblue" if "Bullish" in ob['Type'] else "orangered", width=1.2))
-
-        if show_bos:
-            for ev in struct_events:
-                b_t = time_to_str.get(ev['Break_Time'])
-                if b_t not in valid_times:
-                    continue
-                s_t = time_to_str.get(ev['Start_Time'], first_t)
-                if s_t not in valid_times:
-                    s_t = first_t
-                fig.add_shape(type="line", x0=s_t, y0=ev['Level'], x1=b_t, y1=ev['Level'], line=dict(color=ev['Color'], width=1.2, dash="dot"))
-                fig.add_annotation(x=b_t, y=ev['Level'], text=ev['Label'], showarrow=False, yshift=9 if ev['Dir'] == "up" else -9, font=dict(color=ev['Color'], size=9))
-
-        if show_liq:
-            for sw in sweeps:
-                sw_t = time_to_str.get(sw['Time'])
-                if sw_t in valid_times:
-                    fig.add_annotation(
-                        x=sw_t, y=sw['Price'],
-                        text="💧SSL" if sw['Dir'] == "up" else "💧BSL",
-                        showarrow=False, yshift=-12 if sw['Dir'] == "up" else 12,
-                        font=dict(color="#38bdf8" if sw['Dir'] == "up" else "#fb7185", size=9)
-                    )
-
-        if show_orb and orb:
-            orb_x0 = time_to_str.get(orb['Start_Time'], first_t)
-            if orb_x0 not in valid_times:
-                orb_x0 = first_t
-            fig.add_shape(type="rect", x0=orb_x0, y0=orb['Low'], x1=last_t, y1=orb['High'], fillcolor="rgba(168, 85, 247, 0.08)", line=dict(color="#a855f7", width=1, dash="dash"))
-            fig.add_annotation(x=last_t, y=orb['High'], text=f"ORB H {orb['High']}", showarrow=False, xshift=-30, yshift=8, font=dict(color="#c084fc", size=9))
-            fig.add_annotation(x=last_t, y=orb['Low'], text=f"ORB L {orb['Low']}", showarrow=False, xshift=-30, yshift=-8, font=dict(color="#c084fc", size=9))
-
-        if live_plan:
-            fig.add_hline(y=live_plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {live_plan['entry']}", annotation_position="top right", annotation_font_size=10)
-            fig.add_hline(y=live_plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {live_plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
-            fig.add_hline(y=live_plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1 {live_plan['t1']}", annotation_position="top right", annotation_font_size=10)
-            fig.add_hline(y=live_plan['t2'], line_dash="dot", line_color="#32CD32", annotation_text=f"T2 {live_plan['t2']}", annotation_position="top right", annotation_font_size=10)
-
-        fig.update_layout(
-            template="plotly_dark", paper_bgcolor="#090c12", plot_bgcolor="#0e131d",
-            xaxis_type="category", xaxis=dict(nticks=6, showgrid=False),
-            xaxis2=dict(overlaying='x', side='top', showgrid=False, visible=False, range=[0, vp_max * 4.5]),
-            yaxis=dict(side="right"), xaxis_rangeslider_visible=False,
-            height=530, margin=dict(l=10, r=10, t=20, b=20),
-            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
-        )
-        st.plotly_chart(fig, use_container_width=True)
-        return live_df, live_plan
-
-    if enable_auto_refresh and hasattr(st, "fragment"):
-        @st.fragment(run_every=refresh_sec)
-        def auto_chart_wrapper():
-            render_live_chart()
-        auto_chart_wrapper()
-        df = get_market_data(symbol, period, interval)
-        plan = generate_trade_plan(df, detect_order_blocks(df), capital, risk_pct, rr1, rr2, use_conf_filter)[0] if df is not None else None
-    else:
-        df, plan = render_live_chart()
+            df, plan = render_live_chart()
 
 # ==========================================
-# TAB 3: TRADINGVIEW LIVE CHART WIDGET
-# ==========================================
-with tab_tv:
-    st.subheader("📺 TradingView Live Real-Time Chart")
-    tv_symbols = {
-        "Bitcoin (BTCUSDT)": "BINANCE:BTCUSDT",
-        "Ethereum (ETHUSDT)": "BINANCE:ETHUSDT",
-        "Solana (SOLUSDT)": "BINANCE:SOLUSDT",
-        "Sensex (BSE:SENSEX)": "BSE:SENSEX",
-        "Reliance (BSE:RELIANCE)": "BSE:RELIANCE",
-        "HDFC Bank (BSE:HDFCBANK)": "BSE:HDFCBANK",
-        "TCS (BSE:TCS)": "BSE:TCS",
-        "Infosys (BSE:INFY)": "BSE:INFY",
-        "SBI (BSE:SBIN)": "BSE:SBIN",
-        "Custom Symbol": "CUSTOM"
-    }
-    tv_c1, tv_c2 = st.columns([2, 1])
-    with tv_c1:
-        tv_choice = st.selectbox("TradingView Symbol", list(tv_symbols.keys()), index=0)
-    with tv_c2:
-        tv_tf = st.selectbox("TV Timeframe", ["1", "5", "15", "30", "60", "D", "W"], index=2)
-
-    if tv_symbols[tv_choice] == "CUSTOM":
-        tv_sym = st.text_input("TradingView Symbol (e.g. BINANCE:XRPUSDT, BSE:TATAMOTORS)", value="BINANCE:BTCUSDT").strip().upper()
-    else:
-        tv_sym = tv_symbols[tv_choice]
-
-    tv_html = f"""
-    <div class="tradingview-widget-container" style="height:600px;width:100%">
-      <div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>
-      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
-      {{
-        "autosize": true,
-        "symbol": "{tv_sym}",
-        "interval": "{tv_tf}",
-        "timezone": "Asia/Kolkata",
-        "theme": "dark",
-        "style": "1",
-        "locale": "en",
-        "backgroundColor": "#090c12",
-        "gridColor": "rgba(31, 41, 55, 0.4)",
-        "allow_symbol_change": true,
-        "hide_side_toolbar": false,
-        "calendar": false,
-        "support_host": "https://www.tradingview.com"
-      }}
-      </script>
-    </div>
-    """
-    components.html(tv_html, height=610)
-
-# ==========================================
-# TAB 4: MULTI-MARKET SCANNER
+# TAB 3: MULTI-MARKET SCANNER
 # ==========================================
 with tab_scan:
     st.subheader(f"🔍 Multi-Market SMC Scanner ({interval})")
@@ -961,7 +971,7 @@ with tab_scan:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 5: BACKTESTER
+# TAB 4: BACKTESTER
 # ==========================================
 with tab_bt:
     st.subheader(f"⏳ SMC Backtester — {symbol} ({interval})")
@@ -980,7 +990,7 @@ with tab_bt:
             st.dataframe(bt_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 6: RISK & EXIT MANAGER
+# TAB 5: RISK & EXIT MANAGER
 # ==========================================
 with tab_risk:
     st.subheader("🛡️ Risk & Partial Exit Manager")
@@ -1000,7 +1010,7 @@ with tab_risk:
         st.info(f"**T1 ({curr_sym}{t1_p}):** 50% Book ({t_q//2} qty) → SL to Entry\n\n**T2 ({curr_sym}{t2_p}):** Exit rest ({t_q - t_q//2} qty)")
 
 # ==========================================
-# TAB 7: PRO TRADING JOURNAL (LOCAL + CSV)
+# TAB 6: PRO TRADING JOURNAL (LOCAL + CSV)
 # ==========================================
 with tab_journal:
     with st.expander("➕ Manual Trade Add / CSV Restore", expanded=len(st.session_state.journal) == 0):
@@ -1093,10 +1103,10 @@ with tab_journal:
             st.session_state.journal = []
             st.rerun()
     else:
-        st.info("Abhi journal khali hai. SMC Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
+        st.info("Abhi journal khali hai. Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
 
 # ==========================================
-# TAB 8: LIVE MARKET NEWS
+# TAB 7: LIVE MARKET NEWS
 # ==========================================
 with tab_news:
     st.subheader("📰 Live Market & Crypto News")
