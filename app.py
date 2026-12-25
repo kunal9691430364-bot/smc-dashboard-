@@ -13,6 +13,13 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+# --- SAFE SECRETS HELPER ---
+def get_secret(key, default=""):
+    try:
+        return st.secrets.get(key, default)
+    except Exception:
+        return default
+
 # --- SESSION STATE INIT ---
 if "journal" not in st.session_state:
     st.session_state.journal = []
@@ -424,7 +431,7 @@ with col_pd:
 chart_candles = st.sidebar.slider("Chart Zoom (Candles)", 30, 150, 65, 5)
 enable_auto_refresh = st.sidebar.toggle("🔄 Auto-Refresh", value=False)
 refresh_min = st.sidebar.selectbox("Refresh Interval", [1, 3, 5], index=0, format_func=lambda x: f"Har {x} min")
-refresh_sec = reftg_tokenresh_min * 60 if enable_auto_refresh else None
+refresh_sec = refresh_min * 60 if enable_auto_refresh else None
 
 st.sidebar.markdown("---")
 use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
@@ -435,9 +442,8 @@ rr2 = st.sidebar.number_input("Target 2 (R:R)", min_value=1.5, value=3.0, step=0
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📲 Telegram Alerts")
-tg_token = st.sidebar.text_input("Bot Token", value=st.secrets.get("TG_TOKEN", ""), type="password")
-tg_chat_id = st.sidebar.text_input("Chat ID", value=st.secrets.get("TG_CHAT_ID", ""))
-
+tg_token = st.sidebar.text_input("Bot Token", value=get_secret("TG_TOKEN"), type="password")
+tg_chat_id = st.sidebar.text_input("Chat ID", value=get_secret("TG_CHAT_ID"))
 only_ob_fvg = st.sidebar.checkbox("Sirf High-Prob (OB + FVG)", value=True)
 
 if st.sidebar.button("🔔 Test Telegram", use_container_width=True):
@@ -637,7 +643,6 @@ with tab_chart:
         mtf = get_mtf_trends(symbol)
         ai_score, ai_grade, ai_color, ai_reasons = compute_ai_setup_rating(live_plan, mtf, fvgs, struct_events, sweeps, last_rsi)
 
-        # AI Setup Rating Card
         st.markdown(f"""
         <div class="ai-box">
             <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -690,7 +695,6 @@ with tab_chart:
             st.toast(f"Paper SELL executed: {symbol} x {p_qty}")
             st.rerun()
 
-        # Active Paper Positions Panel
         if st.session_state.paper_positions:
             st.markdown("##### 🎮 Active Paper Positions")
             for idx_p, pos in enumerate(list(st.session_state.paper_positions)):
