@@ -49,6 +49,15 @@ st.markdown("""
         background: #111622; border: 1px solid #1f2937;
         border-radius: 14px; padding: 14px 16px; margin-bottom: 12px;
     }
+    .news-card {
+        background: #111622; border: 1px solid #1e293b;
+        border-left: 3px solid #818cf8;
+        border-radius: 12px; padding: 14px 16px; margin-bottom: 10px;
+    }
+    .news-card a {
+        color: #e6edf3; text-decoration: none; font-weight: 700; font-size: 15px;
+    }
+    .news-card a:hover { color: #818cf8; }
     .badge-bull {
         background: rgba(16, 185, 129, 0.2); color: #34d399;
         border: 1px solid rgba(16, 185, 129, 0.5);
@@ -155,6 +164,35 @@ def get_market_data(symbol, period, interval):
         return df
     except Exception:
         return None
+
+@st.cache_data(ttl=300)
+def get_stock_news(symbol):
+    try:
+        ticker = yf.Ticker(symbol)
+        raw_news = ticker.news or []
+        parsed = []
+        for item in raw_news[:12]:
+            content = item.get("content", item)
+            title = content.get("title") or item.get("title")
+            link = (
+                (content.get("canonicalUrl") or {}).get("url")
+                or (content.get("clickThroughUrl") or {}).get("url")
+                or item.get("link")
+                or "#"
+            )
+            publisher = (
+                (content.get("provider") or {}).get("displayName")
+                or item.get("publisher")
+                or "Market News"
+            )
+            pub_date = content.get("pubDate") or ""
+            if pub_date:
+                pub_date = pub_date[:16].replace("T", " ")
+            if title:
+                parsed.append({"title": title, "publisher": publisher, "link": link, "date": pub_date})
+        return parsed
+    except Exception:
+        return []
 
 @st.cache_data(ttl=300)
 def get_heatmap_data():
@@ -467,13 +505,14 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal = st.tabs([
+tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
     "🔥 Market & Heatmap",
     "📊 Chart & Paper Trade",
     "🔍 Scanner",
     "⏳ Backtest",
     "🛡️ Risk",
-    "📓 Journal"
+    "📓 Journal",
+    "📰 News"
 ])
 
 symbol_map = {
@@ -1001,3 +1040,27 @@ with tab_journal:
             st.rerun()
     else:
         st.info("Abhi journal khali hai. Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
+
+# ==========================================
+# TAB 7: LIVE MARKET NEWS
+# ==========================================
+with tab_news:
+    st.subheader("📰 Live Market & Crypto News")
+    news_options = [f"Active Chart ({symbol})", "RELIANCE.NS", "HDFCBANK.NS", "TCS.NS", "INFY.NS", "BTC-USD", "ETH-USD", "SOL-USD"]
+    n_choice = st.selectbox("News ke liye Symbol select karein:", news_options)
+    news_sym = symbol if n_choice.startswith("Active Chart") else n_choice
+
+    with st.spinner(f"{news_sym} ki latest news load ho rahi hai..."):
+        news_items = get_stock_news(news_sym)
+
+    if not news_items:
+        st.info(f"**{news_sym}** ke liye abhi koi recent news nahi mili. Upar dropdown se `RELIANCE.NS` ya `BTC-USD` try karein.")
+    else:
+        for n in news_items:
+            date_txt = f" • {n['date']}" if n["date"] else ""
+            st.markdown(f"""
+            <div class="news-card">
+                <a href="{n['link']}" target="_blank">{n['title']} ↗</a>
+                <div class="muted" style="margin-top:6px;">{n['publisher']}{date_txt}</div>
+            </div>
+            """, unsafe_allow_html=True)
