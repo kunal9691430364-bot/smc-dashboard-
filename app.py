@@ -245,8 +245,8 @@ def get_mtf_trends(symbol):
             trends[label] = "N/A"
     return trends
 
-# 2. SMC + ICT Detection Functions
-def detect_fvg(df, max_fvgs=4):
+# 2. FULL SMC + ICT DETECTION ENGINE
+def detect_fvg(df, max_fvgs=5):
     fvgs = []
     for i in range(2, len(df)):
         if df['Low'].iloc[i] > df['High'].iloc[i-2]:
@@ -255,7 +255,7 @@ def detect_fvg(df, max_fvgs=4):
             fvgs.append({'Type': 'Bearish FVG', 'Time': df['Time'].iloc[i-1], 'Top': round(float(df['Low'].iloc[i-2]), 2), 'Bottom': round(float(df['High'].iloc[i]), 2)})
     return fvgs[-max_fvgs:]
 
-def detect_order_blocks(df, max_obs=3):
+def detect_order_blocks(df, max_obs=4):
     obs = []
     for i in range(2, len(df) - 1):
         curr, nxt = df.iloc[i], df.iloc[i+1]
@@ -267,7 +267,7 @@ def detect_order_blocks(df, max_obs=3):
                 obs.append({'Type': 'Bearish OB', 'Time': curr['Time'], 'High': round(float(curr['High']), 2), 'Low': round(float(curr['Low']), 2), 'Idx': i})
     return obs[-max_obs:]
 
-def detect_structure(df, swing_len=3, max_events=5):
+def detect_structure(df, swing_len=3, max_events=6):
     events = []
     if len(df) < swing_len * 2 + 5:
         return events
@@ -291,7 +291,7 @@ def detect_structure(df, swing_len=3, max_events=5):
             structure_trend, sl_broken = "bearish", True
     return events[-max_events:]
 
-def detect_liquidity_sweeps(df, lookback=10, max_sweeps=4):
+def detect_liquidity_sweeps(df, lookback=10, max_sweeps=5):
     sweeps = []
     if len(df) <= lookback + 2:
         return sweeps
@@ -305,16 +305,58 @@ def detect_liquidity_sweeps(df, lookback=10, max_sweeps=4):
             sweeps.append({"Type": "BSL Sweep", "Dir": "down", "Time": df['Time'].iloc[i], "Price": round(c_high, 2)})
     return sweeps[-max_sweeps:]
 
-def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi):
+def detect_nse_orb(df, symbol, interval):
+    if symbol.endswith("-USD") or interval not in ["5m", "15m", "30m"]:
+        return None
+    try:
+        ts = pd.to_datetime(df['Time'])
+        ts_ist = ts.dt.tz_convert("Asia/Kolkata") if ts.dt.tz is not None else ts
+        latest_date = ts_ist.dt.date.iloc[-1]
+        mask = (ts_ist.dt.date == latest_date) & ((ts_ist.dt.hour == 9) & (ts_ist.dt.minute >= 15) & (ts_ist.dt.minute < 45))
+        orb_df = df[mask]
+        if orb_df.empty:
+            return None
+        return {"High": round(float(orb_df['High'].max()), 2), "Low": round(float(orb_df['Low'].min()), 2), "Start_Time": orb_df['Time'].iloc[0]}
+    except Exception:
+        return None
+
+def calculate_volume_profile(plot_df, bins=22):
+    p_min, p_max = float(plot_df['Low'].min()), float(plot_df['High'].max())
+    if p_max <= p_min:
+        return None, None, None
+    edges = pd.interval_range(start=p_min, end=p_max, periods=bins)
+    typical = (plot_df['High'] + plot_df['Low'] + plot_df['Close']) / 3
+    use_vol = plot_df['Volume'].sum() > 0
+    weights = plot_df['Volume'] if use_vol else pd.Series([1.0] * len(plot_df), index=plot_df.index)
+    bin_centers, bin_vals = [], []
+    for iv in edges:
+        m = (typical >= iv.left) & (typical <= iv.right)
+        bin_centers.append(round((iv.left + iv.right) / 2, 2))
+        bin_vals.append(float(weights[m].sum()))
+    poc_idx = bin_vals.index(max(bin_vals)) if bin_vals else 0
+    return bin_centers, bin_vals, bin_centers[poc_idx]
+
+def get_premium_discount(df, lookback=50):
+    sub = df.tail(lookback)
+    sh, sl = round(float(sub['High'].max()), 2), round(float(sub['Low'].min()), 2)
+    eq = round((sh + sl) / 2, 2)
+    curr = float(df['Close'].iloc[-1])
+    zone = "DISCOUNT (Buy Zone) 🟢" if curr <= eq else "PREMIUM (Sell Zone) 🔴"
+    return sh, sl, eq, zone
+
+def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi, pd_zone):
     if not plan:
         return 25, "AVOID ❌", "#f87171", ["OB aur 50 EMA trend align nahi hain"]
-    score = 35
-    reasons = ["OB + 50 EMA Aligned (+35)"]
+    score = 30
+    reasons = ["OB + 50 EMA Aligned (+30)"]
     is_buy = "BUY" in plan['direction']
 
+    if (is_buy and "DISCOUNT" in pd_zone) or (not is_buy and "PREMIUM" in pd_zone):
+        score += 15
+        reasons.append("Prem/Disc Zone Aligned (+15)")
     if (is_buy and "BULLISH" in mtf.get("1H Trend", "")) or (not is_buy and "BEARISH" in mtf.get("1H Trend", "")):
-        score += 20
-        reasons.append("1H MTF Aligned (+20)")
+        score += 15
+        reasons.append("1H MTF Aligned (+15)")
     if (is_buy and "BULLISH" in mtf.get("1D Trend", "")) or (not is_buy and "BEARISH" in mtf.get("1D Trend", "")):
         score += 15
         reasons.append("1D MTF Aligned (+15)")
@@ -324,16 +366,13 @@ def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi):
     if struct_events and ((is_buy and struct_events[-1]['Dir'] == "up") or (not is_buy and struct_events[-1]['Dir'] == "down")):
         score += 10
         reasons.append(f"{struct_events[-1]['Label']} Confirmed (+10)")
-    if (is_buy and 45 <= last_rsi <= 72) or (not is_buy and 28 <= last_rsi <= 55):
-        score += 5
-        reasons.append("Healthy RSI (+5)")
     if sweeps and ((is_buy and sweeps[-1]['Dir'] == "up") or (not is_buy and sweeps[-1]['Dir'] == "down")):
         score += 5
         reasons.append("Liquidity Sweep (+5)")
 
     score = min(score, 100)
     if score >= 80:
-        return score, "A+ SETUP 🔥", "#34d399", reasons
+        return score, "A+ SNIPER 🔥", "#34d399", reasons
     elif score >= 60:
         return score, "B GRADE 👍", "#60a5fa", reasons
     elif score >= 45:
@@ -341,12 +380,14 @@ def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi):
     return score, "AVOID ❌", "#f87171", reasons
 
 # --- PASS / BLOCK RISK GATE ---
-def evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym):
+def evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym, sniper_mode=False, ai_score=0):
     if not plan:
         return False, ["Active SMC setup nahi hai (WAIT mode)"]
     issues = []
     max_daily_amt = capital * (max_daily_loss_pct / 100)
     today_loss = abs(min(0.0, st.session_state.paper_cash_pnl))
+    if sniper_mode and ai_score < 75:
+        issues.append(f"Sniper A+ Mode ON hai: Score ({ai_score}%) 75% se kam hai")
     if today_loss >= max_daily_amt:
         issues.append(f"Daily loss limit ({curr_sym}{max_daily_amt:,.0f}) hit ho chuki hai")
     if rr1 < 1.5:
@@ -368,17 +409,11 @@ def run_time_machine(df, entry, sl, target, is_long=True, n_sims=10000, horizon_
     sampled = rng.choice(returns, size=(n_sims, horizon_bars), replace=True)
     paths = entry * np.cumprod(1.0 + sampled, axis=1)
 
-    if is_long:
-        hit_t = paths >= target
-        hit_s = paths <= sl
-    else:
-        hit_t = paths <= target
-        hit_s = paths >= sl
+    hit_t = (paths >= target) if is_long else (paths <= target)
+    hit_s = (paths <= sl) if is_long else (paths >= sl)
 
-    any_t = hit_t.any(axis=1)
-    any_s = hit_s.any(axis=1)
-    first_t = np.where(any_t, np.argmax(hit_t, axis=1), horizon_bars + 1)
-    first_s = np.where(any_s, np.argmax(hit_s, axis=1), horizon_bars + 1)
+    first_t = np.where(hit_t.any(axis=1), np.argmax(hit_t, axis=1), horizon_bars + 1)
+    first_s = np.where(hit_s.any(axis=1), np.argmax(hit_s, axis=1), horizon_bars + 1)
 
     target_first = int(np.sum(first_t < first_s))
     stop_first = int(np.sum(first_s < first_t))
@@ -388,17 +423,8 @@ def run_time_machine(df, entry, sl, target, is_long=True, n_sims=10000, horizon_
     s_pct = round((stop_first / n_sims) * 100, 1)
     o_pct = round((still_open / n_sims) * 100, 1)
 
-    if t_pct >= s_pct + 8:
-        verdict = "FAVORABLE EDGE 🟢"
-    elif s_pct >= t_pct + 8:
-        verdict = "POOR ODDS 🔴"
-    else:
-        verdict = "COIN FLIP / NEUTRAL 🟡"
-
-    return {
-        "target_pct": t_pct, "stop_pct": s_pct, "open_pct": o_pct,
-        "verdict": verdict, "sample_paths": paths[:30]
-    }
+    verdict = "FAVORABLE EDGE 🟢" if t_pct >= s_pct + 8 else ("POOR ODDS 🔴" if s_pct >= t_pct + 8 else "COIN FLIP 🟡")
+    return {"target_pct": t_pct, "stop_pct": s_pct, "open_pct": o_pct, "verdict": verdict, "sample_paths": paths[:30]}
 
 def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2, use_conf_filter=False):
     last_price = float(df['Close'].iloc[-1])
@@ -501,6 +527,7 @@ chart_candles = st.sidebar.slider("SMC Chart Zoom (Candles)", 30, 150, 65, 5)
 live_sector_refresh = st.sidebar.toggle("🔴 Auto-Update Sectors (60s)", value=True)
 
 st.sidebar.markdown("---")
+sniper_mode = st.sidebar.toggle("🎯 Sniper A+ Strategy Mode", value=True, help="Sirf 75%+ confluence wale high-probability setups ko PASS karega.")
 use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
 capital = st.sidebar.number_input("Virtual / Trading Capital", min_value=5000, value=100000, step=5000)
 risk_pct = st.sidebar.slider("Risk per Trade (%)", 0.5, 5.0, 1.0, 0.5)
@@ -587,7 +614,7 @@ symbol_map = {
 }
 
 # ==========================================
-# TAB 1: REAL-TIME TRADINGVIEW HEATMAP + SECTOR FLOW + TOP SETUPS
+# TAB 1: REAL-TIME TRADINGVIEW HEATMAP + SECTOR FLOW
 # ==========================================
 with tab_home:
     hm_c1, hm_c2 = st.columns([2, 2])
@@ -711,67 +738,15 @@ with tab_home:
     else:
         render_sector_board()
 
-    st.markdown("---")
-    st.markdown("#### 🎯 TOP BULLISH & BEARISH SETUP CARDS")
-    if st.button("⚡ Scan Top Setups (Cards View)", type="primary", use_container_width=True):
-        bull_cards, bear_cards = [], []
-        prog = st.progress(0)
-        quick_list = INDIAN_WATCHLIST[:12] + ["BTC-USD", "ETH-USD"]
-        for i, sym in enumerate(quick_list):
-            q_df = get_market_data(sym, period, interval)
-            if q_df is not None and len(q_df) > 15:
-                q_plan, q_price, _, q_rsi, _ = generate_trade_plan(q_df, detect_order_blocks(q_df), capital, risk_pct, rr1, rr2)
-                if q_plan:
-                    obj = {"sym": sym, "price": q_price, "rsi": q_rsi, "plan": q_plan, "df": q_df}
-                    (bull_cards if "BUY" in q_plan['direction'] else bear_cards).append(obj)
-            prog.progress((i + 1) / len(quick_list))
-        prog.empty()
-
-        cb1, cb2 = st.columns(2)
-        with cb1:
-            st.markdown("##### 🟢 TOP BULLISH")
-            for item in bull_cards[:4]:
-                cs, p = get_currency(item['sym']), item['plan']
-                st.markdown(f"""
-                <div class="ob-card-bull">
-                    <div style="display:flex; justify-content:space-between;">
-                        <div><span class="badge-bull">BULLISH</span></div>
-                        <div style="font-size:16px; font-weight:800;">{item['sym']}</div>
-                    </div>
-                    <div style="display:flex; justify-content:space-between; margin-top:8px; font-size:12px;">
-                        <div><span class="muted">OB ZONE</span><br><b>{cs}{p['ob_low']} - {cs}{p['ob_high']}</b></div>
-                        <div><span class="muted">SL</span><br><b class="red-txt">{cs}{p['sl']}</b></div>
-                        <div><span class="muted">T1</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
-                    </div>
-                </div>""", unsafe_allow_html=True)
-                st.plotly_chart(make_mini_sparkline(item['df'], True), use_container_width=True, key=f"sb_{item['sym']}", config={"displayModeBar": False})
-        with cb2:
-            st.markdown("##### 🔴 TOP BEARISH")
-            for item in bear_cards[:4]:
-                cs, p = get_currency(item['sym']), item['plan']
-                st.markdown(f"""
-                <div class="ob-card-bear">
-                    <div style="display:flex; justify-content:space-between;">
-                        <div><span class="badge-bear">BEARISH</span></div>
-                        <div style="font-size:16px; font-weight:800;">{item['sym']}</div>
-                    </div>
-                    <div style="display:flex; justify-content:space-between; margin-top:8px; font-size:12px;">
-                        <div><span class="muted">OB ZONE</span><br><b>{cs}{p['ob_low']} - {cs}{p['ob_high']}</b></div>
-                        <div><span class="muted">SL</span><br><b class="red-txt">{cs}{p['sl']}</b></div>
-                        <div><span class="muted">T1</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
-                    </div>
-                </div>""", unsafe_allow_html=True)
-                st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}", config={"displayModeBar": False})
-
 # ==========================================
-# TAB 2: TRADINGVIEW LIVE + SMC CHART + RISK GATE + PAPER TRADE
+# TAB 2: TRADINGVIEW LIVE + FULL SMC PRO CHART + SNIPER GATE + PAPER TRADE
 # ==========================================
 with tab_chart:
     c_top1, c_top2 = st.columns([2, 2])
     with c_top1:
         market_choice = st.selectbox("Market / Stock / Crypto", list(symbol_map.keys()) + ["Custom Symbol"], label_visibility="collapsed")
     with c_top2:
-        chart_view = st.radio("Chart View", ["📺 TradingView Live", "📊 SMC Chart (OB/FVG)"], horizontal=True, label_visibility="collapsed")
+        chart_view = st.radio("Chart View", ["📊 SMC Pro Chart", "📺 TradingView Live"], horizontal=True, label_visibility="collapsed")
 
     symbol = st.text_input("Custom Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
     curr_sym = get_currency(symbol)
@@ -783,9 +758,11 @@ with tab_chart:
         obs = detect_order_blocks(df)
         struct_events = detect_structure(df)
         sweeps = detect_liquidity_sweeps(df)
+        orb = detect_nse_orb(df, symbol, interval)
+        pd_high, pd_low, pd_eq, pd_zone = get_premium_discount(df)
         plan, last_price, trend, last_rsi, wait_msg = generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2, use_conf_filter)
         mtf = get_mtf_trends(symbol)
-        ai_score, ai_grade, ai_color, ai_reasons = compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi)
+        ai_score, ai_grade, ai_color, ai_reasons = compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi, pd_zone)
 
         st.markdown(f"""
         <div class="ai-box">
@@ -793,14 +770,14 @@ with tab_chart:
                 <div><b>🤖 AI SMC Rating ({symbol}):</b> <span style="color:{ai_color}; font-weight:800; font-size:15px;">{ai_grade}</span></div>
                 <div style="font-size:18px; font-weight:800; color:{ai_color};">{ai_score}%</div>
             </div>
-            <div class="muted" style="margin-top:4px;">{' • '.join(ai_reasons)}</div>
+            <div class="muted" style="margin-top:4px;">Zone: <b>{pd_zone}</b> • {' • '.join(ai_reasons)}</div>
         </div>
         """, unsafe_allow_html=True)
 
-        # --- PASS / BLOCK RISK GATE ---
-        gate_ok, gate_notes = evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym)
+        # --- PASS / BLOCK RISK + SNIPER GATE ---
+        gate_ok, gate_notes = evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym, sniper_mode=sniper_mode, ai_score=ai_score)
         gate_cls = "gate-pass" if gate_ok else "gate-block"
-        gate_lbl = "🚦 RISK GATE: PASS 🟢" if gate_ok else "🚦 RISK GATE: BLOCK 🔴"
+        gate_lbl = "🚦 SNIPER GATE: PASS 🟢" if gate_ok else "🚦 SNIPER GATE: BLOCK 🔴"
         st.markdown(f"""
         <div class="{gate_cls}">
             <b>{gate_lbl}</b> <span class="muted">• {' | '.join(gate_notes)}</span>
@@ -911,10 +888,17 @@ with tab_chart:
         """
         components.html(tv_html, height=chart_height)
     else:
-        chk1, chk2, chk3 = st.columns(3)
-        show_ob = chk1.checkbox("Order Blocks (OB)", value=True)
-        show_fvg = chk2.checkbox("Fair Value Gaps (FVG)", value=True)
-        show_ema = chk3.checkbox("50 EMA Line", value=True)
+        r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+        show_ob = r1c1.checkbox("OB", value=True)
+        show_fvg = r1c2.checkbox("FVG", value=True)
+        show_bos = r1c3.checkbox("BOS/CHoCH", value=True)
+        show_liq = r1c4.checkbox("💧Liquidity", value=True)
+
+        r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+        show_pd = r2c1.checkbox("Prem/Disc", value=True)
+        show_vp = r2c2.checkbox("Vol Profile", value=True)
+        show_orb = r2c3.checkbox("NSE ORB", value=False)
+        show_ema = r2c4.checkbox("50 EMA", value=True)
 
         if df is not None and len(df) > 10:
             time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
@@ -929,20 +913,60 @@ with tab_chart:
                 low=plot_df['Low'], close=plot_df['Close'], name='Price',
                 increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
             )])
+
             if show_ema:
                 fig.add_trace(go.Scatter(x=plot_df['Time_Str'], y=plot_df['EMA50'], line=dict(color='orange', width=1.5), name='50 EMA'))
+
+            vp_max = 1
+            if show_vp:
+                centers, vals, poc = calculate_volume_profile(plot_df)
+                if centers and max(vals) > 0:
+                    vp_max = max(vals)
+                    fig.add_trace(go.Bar(x=vals, y=centers, orientation='h', xaxis='x2', marker=dict(color='rgba(99, 102, 241, 0.22)'), showlegend=False))
+                    fig.add_hline(y=poc, line_dash="dot", line_color="#eab308", annotation_text=f"POC {poc}", annotation_position="top left", annotation_font_size=9)
+
+            if show_pd:
+                fig.add_shape(type="rect", x0=first_t, y0=pd_eq, x1=last_t, y1=pd_high, fillcolor="rgba(239, 68, 68, 0.05)", line_width=0)
+                fig.add_shape(type="rect", x0=first_t, y0=pd_low, x1=last_t, y1=pd_eq, fillcolor="rgba(16, 185, 129, 0.05)", line_width=0)
+                fig.add_hline(y=pd_eq, line_dash="dash", line_color="#94a3b8", annotation_text=f"EQ 50% ({pd_eq})", annotation_position="bottom left", annotation_font_size=9)
+
             if show_fvg:
                 for fvg in fvgs:
                     x0 = time_to_str.get(fvg['Time'], first_t)
                     if x0 not in valid_times:
                         x0 = first_t
                     fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor="rgba(0,255,100,0.14)" if "Bullish" in fvg['Type'] else "rgba(255,50,50,0.14)", line_width=0)
+
             if show_ob:
                 for ob in obs:
                     x0 = time_to_str.get(ob['Time'], first_t)
                     if x0 not in valid_times:
                         x0 = first_t
                     fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor="rgba(0,150,255,0.22)" if "Bullish" in ob['Type'] else "rgba(255,120,0,0.22)", line=dict(color="deepskyblue" if "Bullish" in ob['Type'] else "orangered", width=1.2))
+
+            if show_bos:
+                for ev in struct_events:
+                    b_t = time_to_str.get(ev['Break_Time'])
+                    if b_t not in valid_times:
+                        continue
+                    s_t = time_to_str.get(ev['Start_Time'], first_t)
+                    if s_t not in valid_times:
+                        s_t = first_t
+                    fig.add_shape(type="line", x0=s_t, y0=ev['Level'], x1=b_t, y1=ev['Level'], line=dict(color=ev['Color'], width=1.2, dash="dot"))
+                    fig.add_annotation(x=b_t, y=ev['Level'], text=ev['Label'], showarrow=False, yshift=9 if ev['Dir'] == "up" else -9, font=dict(color=ev['Color'], size=9))
+
+            if show_liq:
+                for sw in sweeps:
+                    sw_t = time_to_str.get(sw['Time'])
+                    if sw_t in valid_times:
+                        fig.add_annotation(x=sw_t, y=sw['Price'], text="💧SSL" if sw['Dir'] == "up" else "💧BSL", showarrow=False, yshift=-12 if sw['Dir'] == "up" else 12, font=dict(color="#38bdf8" if sw['Dir'] == "up" else "#fb7185", size=9))
+
+            if show_orb and orb:
+                orb_x0 = time_to_str.get(orb['Start_Time'], first_t)
+                if orb_x0 not in valid_times:
+                    orb_x0 = first_t
+                fig.add_shape(type="rect", x0=orb_x0, y0=orb['Low'], x1=last_t, y1=orb['High'], fillcolor="rgba(168, 85, 247, 0.08)", line=dict(color="#a855f7", width=1, dash="dash"))
+
             if plan:
                 fig.add_hline(y=plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {plan['entry']}", annotation_position="top right", annotation_font_size=10)
                 fig.add_hline(y=plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
@@ -951,6 +975,7 @@ with tab_chart:
             fig.update_layout(
                 template="plotly_dark", paper_bgcolor="#090c12", plot_bgcolor="#0e131d",
                 xaxis_type="category", xaxis=dict(nticks=6, showgrid=False),
+                xaxis2=dict(overlaying='x', side='top', showgrid=False, visible=False, range=[0, vp_max * 4.5]),
                 yaxis=dict(side="right"), xaxis_rangeslider_visible=False,
                 height=chart_height, margin=dict(l=5, r=5, t=20, b=15),
                 legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
@@ -1003,8 +1028,6 @@ with tab_scan:
 # ==========================================
 with tab_bt:
     st.subheader(f"⏳ Time Machine — 10,000x Odds Simulator ({symbol})")
-    st.caption("Trade lene se pehle stock ke pichle candles ko 10,000 baar replay karke Target vs SL hit hone ke honest odds dekhein.")
-
     if df is not None and len(df) > 20:
         cur_p = float(df['Close'].iloc[-1])
         def_dir = "Long" if (not plan or "BUY" in plan['direction']) else "Short"
