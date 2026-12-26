@@ -2,6 +2,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 import requests
 from datetime import datetime
@@ -76,6 +77,14 @@ st.markdown("""
         background: linear-gradient(90deg, #111827 0%, #171530 100%);
         border: 1px solid #4f46e5; border-radius: 12px;
         padding: 12px 16px; margin: 10px 0;
+    }
+    .gate-pass {
+        background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.45);
+        border-radius: 10px; padding: 10px 14px; margin-bottom: 10px;
+    }
+    .gate-block {
+        background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.45);
+        border-radius: 10px; padding: 10px 14px; margin-bottom: 10px;
     }
     .journal-stat-box {
         background: #111622; border: 1px solid #1e293b;
@@ -331,6 +340,66 @@ def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi):
         return score, "C (RISKY) ⚠️", "#fbbf24", reasons
     return score, "AVOID ❌", "#f87171", reasons
 
+# --- PASS / BLOCK RISK GATE ---
+def evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym):
+    if not plan:
+        return False, ["Active SMC setup nahi hai (WAIT mode)"]
+    issues = []
+    max_daily_amt = capital * (max_daily_loss_pct / 100)
+    today_loss = abs(min(0.0, st.session_state.paper_cash_pnl))
+    if today_loss >= max_daily_amt:
+        issues.append(f"Daily loss limit ({curr_sym}{max_daily_amt:,.0f}) hit ho chuki hai")
+    if rr1 < 1.5:
+        issues.append(f"Target R:R (1:{rr1}) 1.5 se kam hai")
+    if plan['qty'] <= 0:
+        issues.append("Position size 0 hai (Risk/Capital adjust karein)")
+    if plan['risk_amt'] > max(0.0, max_daily_amt - today_loss):
+        issues.append("Is trade ka risk remaining daily budget se zyada hai")
+    if issues:
+        return False, issues
+    return True, [f"Risk {curr_sym}{plan['risk_amt']:,.0f} safe", f"R:R 1:{rr1} OK", f"Qty {plan['qty']} approved"]
+
+# --- TIME MACHINE (10,000x MONTE CARLO SIMULATOR) ---
+def run_time_machine(df, entry, sl, target, is_long=True, n_sims=10000, horizon_bars=25):
+    returns = df['Close'].pct_change().dropna().values
+    if len(returns) < 10 or entry <= 0:
+        return None
+    rng = np.random.default_rng(42)
+    sampled = rng.choice(returns, size=(n_sims, horizon_bars), replace=True)
+    paths = entry * np.cumprod(1.0 + sampled, axis=1)
+
+    if is_long:
+        hit_t = paths >= target
+        hit_s = paths <= sl
+    else:
+        hit_t = paths <= target
+        hit_s = paths >= sl
+
+    any_t = hit_t.any(axis=1)
+    any_s = hit_s.any(axis=1)
+    first_t = np.where(any_t, np.argmax(hit_t, axis=1), horizon_bars + 1)
+    first_s = np.where(any_s, np.argmax(hit_s, axis=1), horizon_bars + 1)
+
+    target_first = int(np.sum(first_t < first_s))
+    stop_first = int(np.sum(first_s < first_t))
+    still_open = n_sims - target_first - stop_first
+
+    t_pct = round((target_first / n_sims) * 100, 1)
+    s_pct = round((stop_first / n_sims) * 100, 1)
+    o_pct = round((still_open / n_sims) * 100, 1)
+
+    if t_pct >= s_pct + 8:
+        verdict = "FAVORABLE EDGE 🟢"
+    elif s_pct >= t_pct + 8:
+        verdict = "POOR ODDS 🔴"
+    else:
+        verdict = "COIN FLIP / NEUTRAL 🟡"
+
+    return {
+        "target_pct": t_pct, "stop_pct": s_pct, "open_pct": o_pct,
+        "verdict": verdict, "sample_paths": paths[:30]
+    }
+
 def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2, use_conf_filter=False):
     last_price = float(df['Close'].iloc[-1])
     last_ema = float(df['EMA50'].iloc[-1])
@@ -435,6 +504,7 @@ st.sidebar.markdown("---")
 use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
 capital = st.sidebar.number_input("Virtual / Trading Capital", min_value=5000, value=100000, step=5000)
 risk_pct = st.sidebar.slider("Risk per Trade (%)", 0.5, 5.0, 1.0, 0.5)
+max_daily_loss_pct = st.sidebar.slider("Max Daily Loss Gate (%)", 1.0, 10.0, 3.0, 0.5)
 rr1 = st.sidebar.number_input("Target 1 (R:R)", min_value=1.0, value=2.0, step=0.5)
 rr2 = st.sidebar.number_input("Target 2 (R:R)", min_value=1.5, value=3.0, step=0.5)
 
@@ -501,7 +571,7 @@ tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs
     "🔥 Live Market",
     "📺 Chart & Paper Trade",
     "🔍 Scanner",
-    "⏳ Backtest",
+    "⏳ Time Machine & Backtest",
     "🛡️ Risk",
     "📓 Journal",
     "📰 News"
@@ -694,7 +764,7 @@ with tab_home:
                 st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}", config={"displayModeBar": False})
 
 # ==========================================
-# TAB 2: TRADINGVIEW LIVE + SMC CHART + PAPER TRADE
+# TAB 2: TRADINGVIEW LIVE + SMC CHART + RISK GATE + PAPER TRADE
 # ==========================================
 with tab_chart:
     c_top1, c_top2 = st.columns([2, 2])
@@ -706,7 +776,6 @@ with tab_chart:
     symbol = st.text_input("Custom Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
     curr_sym = get_currency(symbol)
 
-    # Background SMC Analysis
     df = get_market_data(symbol, period, interval)
     plan = None
     if df is not None and len(df) > 10:
@@ -725,6 +794,16 @@ with tab_chart:
                 <div style="font-size:18px; font-weight:800; color:{ai_color};">{ai_score}%</div>
             </div>
             <div class="muted" style="margin-top:4px;">{' • '.join(ai_reasons)}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        # --- PASS / BLOCK RISK GATE ---
+        gate_ok, gate_notes = evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym)
+        gate_cls = "gate-pass" if gate_ok else "gate-block"
+        gate_lbl = "🚦 RISK GATE: PASS 🟢" if gate_ok else "🚦 RISK GATE: BLOCK 🔴"
+        st.markdown(f"""
+        <div class="{gate_cls}">
+            <b>{gate_lbl}</b> <span class="muted">• {' | '.join(gate_notes)}</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -804,11 +883,7 @@ with tab_chart:
         tv_html = f"""
         <!DOCTYPE html>
         <html>
-        <head>
-            <style>
-                html, body {{ margin: 0; padding: 0; height: 100%; width: 100%; background: #090c12; overflow: hidden; }}
-            </style>
-        </head>
+        <head><style>html, body {{ margin: 0; padding: 0; height: 100%; width: 100%; background: #090c12; overflow: hidden; }}</style></head>
         <body>
             <div class="tradingview-widget-container" style="height:{chart_height}px; width:100%;">
               <div class="tradingview-widget-container__widget" style="height:{chart_height}px; width:100%;"></div>
@@ -924,11 +999,51 @@ with tab_scan:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 4: BACKTESTER
+# TAB 4: TIME MACHINE (10,000x ODDS SIMULATOR) + SMC BACKTESTER
 # ==========================================
 with tab_bt:
-    st.subheader(f"⏳ SMC Backtester — {symbol} ({interval})")
+    st.subheader(f"⏳ Time Machine — 10,000x Odds Simulator ({symbol})")
+    st.caption("Trade lene se pehle stock ke pichle candles ko 10,000 baar replay karke Target vs SL hit hone ke honest odds dekhein.")
+
     if df is not None and len(df) > 20:
+        cur_p = float(df['Close'].iloc[-1])
+        def_dir = "Long" if (not plan or "BUY" in plan['direction']) else "Short"
+        def_entry = float(plan['entry']) if plan else round(cur_p, 2)
+        def_sl = float(plan['sl']) if plan else round(cur_p * 0.99, 2)
+        def_t1 = float(plan['t1']) if plan else round(cur_p * 1.02, 2)
+
+        tm1, tm2, tm3, tm4, tm5 = st.columns(5)
+        tm_dir = tm1.selectbox("Direction", ["Long", "Short"], index=0 if def_dir == "Long" else 1)
+        tm_entry = tm2.number_input("Entry", value=def_entry, step=1.0, key="tm_e")
+        tm_sl = tm3.number_input("Stop Loss", value=def_sl, step=1.0, key="tm_s")
+        tm_target = tm4.number_input("Target", value=def_t1, step=1.0, key="tm_t")
+        tm_bars = tm5.slider("Horizon (Candles)", 10, 60, 25, 5)
+
+        if st.button("🚀 Run 10,000x Time Machine", type="primary", use_container_width=True):
+            sim = run_time_machine(df, tm_entry, tm_sl, tm_target, is_long=(tm_dir == "Long"), n_sims=10000, horizon_bars=tm_bars)
+            if sim:
+                s1, s2, s3, s4 = st.columns(4)
+                s1.metric("🎯 Target First", f"{sim['target_pct']}%")
+                s2.metric("🛑 Stop First", f"{sim['stop_pct']}%")
+                s3.metric("⏳ Still Open", f"{sim['open_pct']}%")
+                s4.metric("Verdict", sim["verdict"])
+
+                sim_fig = go.Figure()
+                x_ax = list(range(1, tm_bars + 1))
+                for path in sim["sample_paths"]:
+                    sim_fig.add_trace(go.Scatter(x=x_ax, y=path, mode="lines", line=dict(color="rgba(129, 140, 248, 0.28)", width=1.2), showlegend=False))
+                sim_fig.add_hline(y=tm_target, line_dash="dot", line_color="#34d399", annotation_text=f"TARGET {tm_target}")
+                sim_fig.add_hline(y=tm_entry, line_dash="dash", line_color="#60a5fa", annotation_text=f"ENTRY {tm_entry}")
+                sim_fig.add_hline(y=tm_sl, line_dash="dot", line_color="#f87171", annotation_text=f"SL {tm_sl}")
+                sim_fig.update_layout(
+                    template="plotly_dark", height=290, paper_bgcolor="#0e131d", plot_bgcolor="#0e131d",
+                    margin=dict(l=10, r=10, t=15, b=10), xaxis=dict(title="Future Candles", gridcolor="#1f2937"),
+                    yaxis=dict(gridcolor="#1f2937")
+                )
+                st.plotly_chart(sim_fig, use_container_width=True, config={"displayModeBar": False})
+
+        st.markdown("---")
+        st.subheader(f"📜 Historical SMC Backtest — {symbol} ({interval})")
         bt_df = run_smc_backtest(df, rr1, capital, risk_pct)
         if bt_df.empty:
             st.info("Is period mein koi complete setup nahi mila. Sidebar se Data Period badhayein.")
@@ -949,9 +1064,8 @@ with tab_risk:
     st.subheader("🛡️ Risk & Partial Exit Manager")
     col_r1, col_r2 = st.columns(2)
     with col_r1:
-        daily_limit_pct = st.slider("Max Daily Loss (%)", 1.0, 10.0, 3.0, 0.5)
-        loss_today = st.number_input(f"Aaj ka Loss ({curr_sym})", min_value=0.0, value=0.0, step=500.0)
-        rem = capital * (daily_limit_pct / 100) - loss_today
+        loss_today = st.number_input(f"Aaj ka Loss ({curr_sym})", min_value=0.0, value=float(abs(min(0.0, st.session_state.paper_cash_pnl))), step=500.0)
+        rem = capital * (max_daily_loss_pct / 100) - loss_today
         st.error("🛑 STOP TRADING! Daily limit hit.") if rem <= 0 else st.success(f"✅ Safe! Remaining risk budget: {curr_sym}{rem:,.0f}")
     with col_r2:
         e_p = st.number_input("Entry", value=float(plan['entry']) if plan else 1000.0)
