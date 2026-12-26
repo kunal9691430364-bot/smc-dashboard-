@@ -33,7 +33,7 @@ if "paper_cash_pnl" not in st.session_state:
 st.markdown("""
 <style>
     .stApp { background-color: #090c12; color: #e6edf3; }
-    .block-container { padding-top: 1rem; padding-left: 0.7rem; padding-right: 0.7rem; max-width: 100%; }
+    .block-container { padding-top: 0.7rem; padding-left: 0.6rem; padding-right: 0.6rem; max-width: 100%; }
     section[data-testid="stSidebar"] { background-color: #0d111a; border-right: 1px solid #1f2937; }
     .ob-card-bull {
         background: linear-gradient(145deg, #0b1915 0%, #0d131a 100%);
@@ -56,9 +56,7 @@ st.markdown("""
         border-left: 3px solid #818cf8;
         border-radius: 12px; padding: 14px 16px; margin-bottom: 10px;
     }
-    .news-card a {
-        color: #e6edf3; text-decoration: none; font-weight: 700; font-size: 15px;
-    }
+    .news-card a { color: #e6edf3; text-decoration: none; font-weight: 700; font-size: 15px; }
     .news-card a:hover { color: #818cf8; }
     .badge-bull {
         background: rgba(16, 185, 129, 0.2); color: #34d399;
@@ -100,12 +98,6 @@ INDIAN_WATCHLIST = [
     "INFY.NS", "TCS.NS", "BHARTIARTL.NS", "ITC.NS",
     "LT.NS", "AXISBANK.NS", "KOTAKBANK.NS", "TATAMOTORS.NS",
     "M&M.NS", "SUNPHARMA.NS", "BAJFINANCE.NS"
-]
-
-HEATMAP_STOCKS = [
-    "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "TCS.NS",
-    "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "LT.NS", "AXISBANK.NS",
-    "KOTAKBANK.NS", "TATAMOTORS.NS", "M&M.NS", "SUNPHARMA.NS", "BAJFINANCE.NS"
 ]
 
 CRYPTO_WATCHLIST = ["BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD", "ADA-USD"]
@@ -220,30 +212,6 @@ def get_stock_news(symbol):
         return []
 
 @st.cache_data(ttl=45)
-def get_heatmap_data():
-    try:
-        raw = yf.download(HEATMAP_STOCKS, period="5d", interval="1d", progress=False)
-        if raw.empty:
-            return []
-        close_df = raw['Close'] if isinstance(raw.columns, pd.MultiIndex) else raw[['Close']]
-        items = []
-        for sym in HEATMAP_STOCKS:
-            if sym in close_df.columns:
-                col = close_df[sym].dropna()
-                if len(col) >= 2:
-                    prev_c, last_c = float(col.iloc[-2]), float(col.iloc[-1])
-                    pct = round(((last_c - prev_c) / prev_c) * 100, 2)
-                    items.append({
-                        "Stock": sym.replace(".NS", ""),
-                        "Price": round(last_c, 2),
-                        "Change": pct,
-                        "Size": max(abs(pct), 0.35)
-                    })
-        return items
-    except Exception:
-        return []
-
-@st.cache_data(ttl=45)
 def get_sector_flow_data():
     flow_series, summary = {}, []
     for name, sym in NSE_SECTORS.items():
@@ -268,7 +236,7 @@ def get_mtf_trends(symbol):
             trends[label] = "N/A"
     return trends
 
-# 2. SMC + ICT Detection Functions (Background Engine)
+# 2. SMC + ICT Detection Functions
 def detect_fvg(df, max_fvgs=4):
     fvgs = []
     for i in range(2, len(df)):
@@ -459,8 +427,9 @@ with col_pd:
     period_options = ["1d", "5d", "1mo"] if interval in ["5m", "15m", "30m"] else ["1mo", "3mo", "6mo", "1y"]
     period = st.selectbox("Data Period", period_options, index=1 if len(period_options) > 1 else 0)
 
-chart_height = st.sidebar.slider("📏 Chart Height (px)", 520, 950, 720, 30)
-live_market_refresh = st.sidebar.toggle("🔴 Live Heatmap & Sectors (60s)", value=True)
+chart_height = st.sidebar.slider("📏 Chart Height (px)", 480, 900, 620, 20)
+chart_candles = st.sidebar.slider("SMC Chart Zoom (Candles)", 30, 150, 65, 5)
+live_sector_refresh = st.sidebar.toggle("🔴 Auto-Update Sectors (60s)", value=True)
 
 st.sidebar.markdown("---")
 use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
@@ -482,10 +451,10 @@ if st.sidebar.button("🔔 Test Telegram", use_container_width=True):
 if st.sidebar.button("🔄 Refresh Data", use_container_width=True):
     st.cache_data.clear()
 
-# --- TOP HEADER ---
+# --- TOP HEADER + LIVE TICKER TAPE ---
 virtual_equity = capital + st.session_state.paper_cash_pnl
 st.markdown(f"""
-<div style="display:flex; justify-content:space-between; align-items:center; padding-bottom:8px; border-bottom:1px solid #1f2937; margin-bottom:12px;">
+<div style="display:flex; justify-content:space-between; align-items:center; padding-bottom:6px; border-bottom:1px solid #1f2937; margin-bottom:6px;">
     <div>
         <div style="font-size:21px; font-weight:800; letter-spacing:-0.5px;">⚡ OrderBlock <span style="color:#818cf8;">Pro</span></div>
         <div class="muted">{get_greeting()}, Kunal • Paper Equity: <b style="color:#34d399;">₹{virtual_equity:,.0f}</b></div>
@@ -496,9 +465,41 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
+ticker_html = """
+<!DOCTYPE html>
+<html>
+<head><style>html, body { margin:0; padding:0; background:#090c12; overflow:hidden; }</style></head>
+<body>
+<div class="tradingview-widget-container">
+  <div class="tradingview-widget-container__widget"></div>
+  <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-ticker-tape.js" async>
+  {
+    "symbols": [
+      {"proName": "BSE:SENSEX", "title": "SENSEX"},
+      {"proName": "BINANCE:BTCUSDT", "title": "BTC/USDT"},
+      {"proName": "BINANCE:ETHUSDT", "title": "ETH/USDT"},
+      {"proName": "BINANCE:SOLUSDT", "title": "SOL/USDT"},
+      {"proName": "BSE:RELIANCE", "title": "RELIANCE"},
+      {"proName": "BSE:HDFCBANK", "title": "HDFC BANK"},
+      {"proName": "BSE:TCS", "title": "TCS"},
+      {"proName": "BSE:INFY", "title": "INFY"}
+    ],
+    "showSymbolLogo": true,
+    "isTransparent": true,
+    "displayMode": "adaptive",
+    "colorTheme": "dark",
+    "locale": "en"
+  }
+  </script>
+</div>
+</body>
+</html>
+"""
+components.html(ticker_html, height=48)
+
 tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
     "🔥 Live Market",
-    "📺 Live Chart & Paper Trade",
+    "📺 Chart & Paper Trade",
     "🔍 Scanner",
     "⏳ Backtest",
     "🛡️ Risk",
@@ -516,36 +517,77 @@ symbol_map = {
 }
 
 # ==========================================
-# TAB 1: LIVE HEATMAP + LIVE SECTOR FLOW + TOP SETUPS
+# TAB 1: REAL-TIME TRADINGVIEW HEATMAP + SECTOR FLOW + TOP SETUPS
 # ==========================================
 with tab_home:
-    def render_live_market_board():
-        st.caption(f"🟢 Auto-Live Feed Active • Last Updated: **{datetime.now().strftime('%H:%M:%S')}**")
-        st.markdown("#### 🔥 NIFTY TOP STOCKS HEATMAP (LIVE 1D %)")
-        hm_data = get_heatmap_data()
-        if hm_data:
-            hm_df = pd.DataFrame(hm_data)
-            hm_fig = go.Figure(go.Treemap(
-                labels=hm_df["Stock"],
-                parents=[""] * len(hm_df),
-                values=hm_df["Size"],
-                text=[f"<b>{r['Stock']}</b><br>{r['Change']:+.2f}%<br>₹{r['Price']}" for _, r in hm_df.iterrows()],
-                textinfo="text",
-                marker=dict(
-                    colors=hm_df["Change"],
-                    colorscale=[[0, "#dc2626"], [0.5, "#1f2937"], [1, "#10b981"]],
-                    cmid=0
-                )
-            ))
-            hm_fig.update_layout(
-                template="plotly_dark", height=320,
-                paper_bgcolor="#090c12", margin=dict(l=5, r=5, t=5, b=5)
-            )
-            st.plotly_chart(hm_fig, use_container_width=True)
-        else:
-            st.caption("Heatmap data abhi load nahi ho paya.")
+    hm_c1, hm_c2 = st.columns([2, 2])
+    with hm_c1:
+        st.markdown("#### 🔥 LIVE MARKET HEATMAP")
+    with hm_c2:
+        hm_mode = st.radio("Heatmap Mode", ["🇮🇳 India (Sensex)", "🪙 Crypto 24/7"], horizontal=True, label_visibility="collapsed")
 
-        st.markdown("#### 🌊 SECTOR FLOW (LIVE 5D Normalized %)")
+    if hm_mode == "🇮🇳 India (Sensex)":
+        hm_widget_html = """
+        <!DOCTYPE html>
+        <html>
+        <head><style>html, body { margin:0; padding:0; height:100%; background:#090c12; overflow:hidden; }</style></head>
+        <body>
+        <div class="tradingview-widget-container" style="height:440px; width:100%;">
+          <div class="tradingview-widget-container__widget" style="height:440px; width:100%;"></div>
+          <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-stock-heatmap.js" async>
+          {
+            "exchanges": [],
+            "dataSource": "SENSEX",
+            "grouping": "sector",
+            "blockSize": "market_cap_basic",
+            "blockColor": "change",
+            "locale": "en",
+            "symbolUrl": "",
+            "colorTheme": "dark",
+            "hasTopBar": false,
+            "isDataSetEnabled": false,
+            "isZoomEnabled": true,
+            "hasSymbolTooltip": true,
+            "width": "100%",
+            "height": 440
+          }
+          </script>
+        </div>
+        </body>
+        </html>
+        """
+    else:
+        hm_widget_html = """
+        <!DOCTYPE html>
+        <html>
+        <head><style>html, body { margin:0; padding:0; height:100%; background:#090c12; overflow:hidden; }</style></head>
+        <body>
+        <div class="tradingview-widget-container" style="height:440px; width:100%;">
+          <div class="tradingview-widget-container__widget" style="height:440px; width:100%;"></div>
+          <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-crypto-coins-heatmap.js" async>
+          {
+            "dataSource": "Crypto",
+            "blockSize": "market_cap_calc",
+            "blockColor": "24h_close_change|5",
+            "locale": "en",
+            "symbolUrl": "",
+            "colorTheme": "dark",
+            "hasTopBar": false,
+            "isDataSetEnabled": false,
+            "isZoomEnabled": true,
+            "hasSymbolTooltip": true,
+            "width": "100%",
+            "height": 440
+          }
+          </script>
+        </div>
+        </body>
+        </html>
+        """
+    components.html(hm_widget_html, height=445)
+
+    def render_sector_board():
+        st.markdown("#### 🌊 NSE SECTOR FLOW (5D Normalized %)")
         flow_series, sector_summary = get_sector_flow_data()
         if flow_series:
             s_fig = go.Figure()
@@ -553,17 +595,19 @@ with tab_home:
                 last_v = float(p_vals.iloc[-1])
                 s_fig.add_trace(go.Scatter(
                     x=list(range(len(p_vals))), y=p_vals, mode='lines',
-                    name=f"{sec_name} ({last_v:+.2f}%)",
+                    name=f"{sec_name.replace('NIFTY ', '')} ({last_v:+.1f}%)",
                     line=dict(color="#34d399" if last_v >= 0 else "#f87171", width=2)
                 ))
             s_fig.add_hline(y=0, line_dash="dot", line_color="#475569")
             s_fig.update_layout(
-                template="plotly_dark", height=240, paper_bgcolor="#0e131d", plot_bgcolor="#0e131d",
-                margin=dict(l=10, r=10, t=10, b=10), xaxis=dict(visible=False),
-                yaxis=dict(ticksuffix="%", gridcolor="#1f2937"),
-                legend=dict(orientation="h", yanchor="top", y=-0.05, font=dict(size=10))
+                template="plotly_dark", height=280,
+                paper_bgcolor="#0e131d", plot_bgcolor="#0e131d",
+                margin=dict(l=10, r=10, t=12, b=10),
+                xaxis=dict(visible=False),
+                yaxis=dict(ticksuffix="%", autorange=True, gridcolor="#1f2937", zeroline=False),
+                legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="left", x=0, font=dict(size=10))
             )
-            st.plotly_chart(s_fig, use_container_width=True)
+            st.plotly_chart(s_fig, use_container_width=True, config={"displayModeBar": False})
 
             c_str, c_weak = st.columns(2)
             with c_str:
@@ -589,13 +633,13 @@ with tab_home:
                         <div class="muted">LTP: ₹{sec['Price']:,.2f}</div>
                     </div>""", unsafe_allow_html=True)
 
-    if live_market_refresh and hasattr(st, "fragment"):
+    if live_sector_refresh and hasattr(st, "fragment"):
         @st.fragment(run_every=60)
-        def live_market_fragment():
-            render_live_market_board()
-        live_market_fragment()
+        def live_sector_fragment():
+            render_sector_board()
+        live_sector_fragment()
     else:
-        render_live_market_board()
+        render_sector_board()
 
     st.markdown("---")
     st.markdown("#### 🎯 TOP BULLISH & BEARISH SETUP CARDS")
@@ -630,7 +674,7 @@ with tab_home:
                         <div><span class="muted">T1</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
                     </div>
                 </div>""", unsafe_allow_html=True)
-                st.plotly_chart(make_mini_sparkline(item['df'], True), use_container_width=True, key=f"sb_{item['sym']}")
+                st.plotly_chart(make_mini_sparkline(item['df'], True), use_container_width=True, key=f"sb_{item['sym']}", config={"displayModeBar": False})
         with cb2:
             st.markdown("##### 🔴 TOP BEARISH")
             for item in bear_cards[:4]:
@@ -647,24 +691,22 @@ with tab_home:
                         <div><span class="muted">T1</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
                     </div>
                 </div>""", unsafe_allow_html=True)
-                st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}")
+                st.plotly_chart(make_mini_sparkline(item['df'], False), use_container_width=True, key=f"ss_{item['sym']}", config={"displayModeBar": False})
 
 # ==========================================
-# TAB 2: TRADINGVIEW LIVE CHART + AI SMC SIGNALS + 1-CLICK PAPER TRADING
+# TAB 2: TRADINGVIEW LIVE + SMC CHART + PAPER TRADE
 # ==========================================
 with tab_chart:
-    c_sel1, c_sel2, c_sel3 = st.columns([2, 2, 1])
-    with c_sel1:
+    c_top1, c_top2 = st.columns([2, 2])
+    with c_top1:
         market_choice = st.selectbox("Market / Stock / Crypto", list(symbol_map.keys()) + ["Custom Symbol"], label_visibility="collapsed")
-    symbol = st.text_input("Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
+    with c_top2:
+        chart_view = st.radio("Chart View", ["📺 TradingView Live", "📊 SMC Chart (OB/FVG)"], horizontal=True, label_visibility="collapsed")
+
+    symbol = st.text_input("Custom Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper() if market_choice == "Custom Symbol" else symbol_map[market_choice]
     curr_sym = get_currency(symbol)
 
-    with c_sel2:
-        tv_sym = st.text_input("TradingView Symbol", value=map_to_tv_symbol(symbol), label_visibility="collapsed").strip().upper()
-    with c_sel3:
-        show_tv_tools = st.checkbox("✏️ Draw", value=False)
-
-    # Background SMC Analysis for AI Rating & Paper Trading
+    # Background SMC Analysis
     df = get_market_data(symbol, period, interval)
     plan = None
     if df is not None and len(df) > 10:
@@ -752,32 +794,93 @@ with tab_chart:
                         st.toast("Trade Closed & Saved to Journal!")
                         st.rerun()
 
-    # --- FULL-WIDTH TRADINGVIEW LIVE CHART ---
-    tv_tf = map_to_tv_interval(interval)
-    hide_toolbar_js = "false" if show_tv_tools else "true"
-    tv_html = f"""
-    <div class="tradingview-widget-container" style="height:{chart_height}px;width:100%">
-      <div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>
-      <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
-      {{
-        "autosize": true,
-        "symbol": "{tv_sym}",
-        "interval": "{tv_tf}",
-        "timezone": "Asia/Kolkata",
-        "theme": "dark",
-        "style": "1",
-        "locale": "en",
-        "backgroundColor": "#090c12",
-        "gridColor": "rgba(31, 41, 55, 0.35)",
-        "allow_symbol_change": true,
-        "hide_side_toolbar": {hide_toolbar_js},
-        "calendar": false,
-        "support_host": "https://www.tradingview.com"
-      }}
-      </script>
-    </div>
-    """
-    components.html(tv_html, height=chart_height + 10)
+    # --- CHART DISPLAY ---
+    if chart_view == "📺 TradingView Live":
+        tv_sym = map_to_tv_symbol(symbol)
+        tv_tf = map_to_tv_interval(interval)
+        show_tv_tools = st.checkbox("✏️ Drawing Tools", value=False)
+        hide_toolbar_js = "false" if show_tv_tools else "true"
+
+        tv_html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <style>
+                html, body {{ margin: 0; padding: 0; height: 100%; width: 100%; background: #090c12; overflow: hidden; }}
+            </style>
+        </head>
+        <body>
+            <div class="tradingview-widget-container" style="height:{chart_height}px; width:100%;">
+              <div class="tradingview-widget-container__widget" style="height:{chart_height}px; width:100%;"></div>
+              <script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>
+              {{
+                "width": "100%",
+                "height": {chart_height},
+                "symbol": "{tv_sym}",
+                "interval": "{tv_tf}",
+                "timezone": "Asia/Kolkata",
+                "theme": "dark",
+                "style": "1",
+                "locale": "en",
+                "backgroundColor": "#090c12",
+                "gridColor": "rgba(31, 41, 55, 0.35)",
+                "allow_symbol_change": true,
+                "hide_side_toolbar": {hide_toolbar_js},
+                "calendar": false,
+                "support_host": "https://www.tradingview.com"
+              }}
+              </script>
+            </div>
+        </body>
+        </html>
+        """
+        components.html(tv_html, height=chart_height)
+    else:
+        chk1, chk2, chk3 = st.columns(3)
+        show_ob = chk1.checkbox("Order Blocks (OB)", value=True)
+        show_fvg = chk2.checkbox("Fair Value Gaps (FVG)", value=True)
+        show_ema = chk3.checkbox("50 EMA Line", value=True)
+
+        if df is not None and len(df) > 10:
+            time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
+            df['Time_Str'] = pd.to_datetime(df['Time']).dt.strftime(time_fmt)
+            time_to_str = dict(zip(df['Time'], df['Time_Str']))
+            plot_df = df.tail(chart_candles).copy()
+            valid_times = set(plot_df['Time_Str'])
+            first_t, last_t = plot_df['Time_Str'].iloc[0], plot_df['Time_Str'].iloc[-1]
+
+            fig = go.Figure(data=[go.Candlestick(
+                x=plot_df['Time_Str'], open=plot_df['Open'], high=plot_df['High'],
+                low=plot_df['Low'], close=plot_df['Close'], name='Price',
+                increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
+            )])
+            if show_ema:
+                fig.add_trace(go.Scatter(x=plot_df['Time_Str'], y=plot_df['EMA50'], line=dict(color='orange', width=1.5), name='50 EMA'))
+            if show_fvg:
+                for fvg in fvgs:
+                    x0 = time_to_str.get(fvg['Time'], first_t)
+                    if x0 not in valid_times:
+                        x0 = first_t
+                    fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor="rgba(0,255,100,0.14)" if "Bullish" in fvg['Type'] else "rgba(255,50,50,0.14)", line_width=0)
+            if show_ob:
+                for ob in obs:
+                    x0 = time_to_str.get(ob['Time'], first_t)
+                    if x0 not in valid_times:
+                        x0 = first_t
+                    fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor="rgba(0,150,255,0.22)" if "Bullish" in ob['Type'] else "rgba(255,120,0,0.22)", line=dict(color="deepskyblue" if "Bullish" in ob['Type'] else "orangered", width=1.2))
+            if plan:
+                fig.add_hline(y=plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {plan['entry']}", annotation_position="top right", annotation_font_size=10)
+                fig.add_hline(y=plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
+                fig.add_hline(y=plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1 {plan['t1']}", annotation_position="top right", annotation_font_size=10)
+
+            fig.update_layout(
+                template="plotly_dark", paper_bgcolor="#090c12", plot_bgcolor="#0e131d",
+                xaxis_type="category", xaxis=dict(nticks=6, showgrid=False),
+                yaxis=dict(side="right"), xaxis_rangeslider_visible=False,
+                height=chart_height, margin=dict(l=5, r=5, t=20, b=15),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+            )
+            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 # ==========================================
 # TAB 3: MULTI-MARKET SCANNER
@@ -929,7 +1032,7 @@ with tab_journal:
         eq_fig.add_trace(go.Scatter(x=list(range(1, len(j_df)+1)), y=j_df["Cum_PnL"], name="Cumulative P&L", mode="lines", line=dict(color="#818cf8", width=2.5), fill="tozeroy", fillcolor="rgba(129,140,248,0.14)"))
         eq_fig.add_trace(go.Scatter(x=list(range(1, len(j_df)+1)), y=j_df["Drawdown"], name="Drawdown", mode="lines", line=dict(color="#f87171", width=2)))
         eq_fig.update_layout(template="plotly_dark", height=240, paper_bgcolor="#0e131d", plot_bgcolor="#0e131d", margin=dict(l=10, r=10, t=10, b=10), xaxis=dict(title="Trade #", gridcolor="#1f2937"), yaxis=dict(gridcolor="#1f2937"), legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0))
-        st.plotly_chart(eq_fig, use_container_width=True)
+        st.plotly_chart(eq_fig, use_container_width=True, config={"displayModeBar": False})
 
         g1, g2 = st.columns(2)
         with g1:
@@ -953,7 +1056,7 @@ with tab_journal:
             st.session_state.journal = []
             st.rerun()
     else:
-        st.info("Abhi journal khali hai. Live Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
+        st.info("Abhi journal khali hai. Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
 
 # ==========================================
 # TAB 7: LIVE MARKET NEWS
