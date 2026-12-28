@@ -325,7 +325,7 @@ def fetch_strip_quotes(items):
 
 def get_event_expiry_shield():
     ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-    wd = ist_now.weekday()  # 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri
+    wd = ist_now.weekday()
     hr, mn = ist_now.hour, ist_now.minute
     if wd == 3:
         return True, "⚠️ HIGH VOLATILITY: NIFTY WEEKLY EXPIRY TODAY", "Gamma spikes & institutional unwinding possible • Size kam rakhein"
@@ -1038,7 +1038,6 @@ with tab_chart:
                     curr_p = float(pos_df['Close'].iloc[-1]) if (pos_df is not None and not pos_df.empty) else pos["Entry"]
                 run_pnl = (curr_p - pos["Entry"]) * pos["Qty"] if pos["Direction"] == "Long" else (pos["Entry"] - curr_p) * pos["Qty"]
 
-                # Auto-Breakeven check at 1:1 R:R
                 orig_sl = pos.get("Orig_SL", pos["Entry"] * (0.992 if pos["Direction"] == "Long" else 1.008))
                 r_dist = max(abs(pos["Entry"] - orig_sl), pos["Entry"] * 0.002)
                 if auto_be_global and not pos.get("BE", False):
@@ -1067,7 +1066,6 @@ with tab_chart:
 # TAB 2: 🧠 QUANT RADAR & AI (MACRO + EXPIRY SHIELD + CVD ABSORPTION + HINGLISH EXPLAINER)
 # ==========================================
 with tab_quant:
-    # 1. Global Macro & Correlation Radar
     macro_data = fetch_strip_quotes([("DXY (USD)", "DX-Y.NYB"), ("NASDAQ", "^IXIC"), ("GOLD", "GC=F")])
     m_html = '<div class="pulse-grid">'
     for ml, mv, mc in macro_data:
@@ -1081,7 +1079,6 @@ with tab_quant:
     m_html += '</div>'
     st.markdown(m_html, unsafe_allow_html=True)
 
-    # 2. High-Impact Event & Expiry Shield
     is_warn, sh_title, sh_sub = get_event_expiry_shield()
     st.markdown(f"""
     <div class="{'shield-warn' if is_warn else 'shield-safe'}">
@@ -1090,7 +1087,6 @@ with tab_quant:
     </div>
     """, unsafe_allow_html=True)
 
-    # 3. Delta Divergence & Absorption Radar Chart (Price + CVD Subplot)
     if df is not None and len(df) > 20:
         q_df = df.tail(45).copy()
         time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
@@ -1108,7 +1104,7 @@ with tab_quant:
         q_fig.add_trace(go.Scatter(
             x=q_df['Time_Str'], y=q_df['CVD'], mode='lines', name='CVD',
             line=dict(color=cvd_clr, width=2), fill='tozeroy',
-            fill_color='rgba(52,211,153,0.12)' if cvd_clr == '#34d399' else 'rgba(248,113,113,0.12)'
+            fillcolor='rgba(52,211,153,0.12)' if cvd_clr == '#34d399' else 'rgba(248,113,113,0.12)'
         ), row=2, col=1)
 
         if absorption and absorption['Time'] in t_map:
@@ -1131,7 +1127,6 @@ with tab_quant:
         q_fig.update_yaxes(side="right", gridcolor="#1f2937")
         st.plotly_chart(q_fig, use_container_width=True, config={"displayModeBar": False})
 
-        # 4. 1-Click AI Setup Explainer (Hinglish)
         ai_lines = build_hinglish_ai_explainer(symbol, plan, mtf, pd_zone, sweeps, absorption, macro_data, ai_score, ai_grade)
         st.markdown(f"""
         <div class="ai-box">
@@ -1168,7 +1163,6 @@ with tab_replay:
         cur_close = round(float(cur_bar['Close']), 2)
         cur_high, cur_low = float(cur_bar['High']), float(cur_bar['Low'])
 
-        # Auto-Trailing SL & Breakeven Engine update on active replay trade
         rt = st.session_state.replay_trade
         if rt is not None:
             r_dist = max(abs(rt["Entry"] - rt["Orig_SL"]), rt["Entry"] * 0.002)
@@ -1203,7 +1197,6 @@ with tab_replay:
                     st.session_state.replay_trade = None
                     rt = None
 
-        # Header Status Card
         if rt is not None:
             live_rpnl = round((cur_close - rt["Entry"]) * rt["Qty"] if rt["Dir"] == "Long" else (rt["Entry"] - cur_close) * rt["Qty"], 2)
             st.markdown(f"""
@@ -1226,7 +1219,6 @@ with tab_replay:
                 <div class="muted">Current Candle Close: <b style="color:#f8fafc;">{curr_sym}{cur_close:,.2f}</b> • Auto-Breakeven: <b>{'ON 🟢' if auto_be_global else 'OFF'}</b></div>
             </div>""", unsafe_allow_html=True)
 
-        # Replay Chart
         vis_rep = rep_df.tail(45).copy()
         time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
         vis_rep['Time_Str'] = pd.to_datetime(vis_rep['Time']).dt.strftime(time_fmt)
@@ -1253,7 +1245,6 @@ with tab_replay:
         )
         st.plotly_chart(r_fig, use_container_width=True, config={"displayModeBar": False})
 
-        # Replay Controls Bar
         rc1, rc2, rc3, rc4 = st.columns(4)
         if rc1.button("⏮️ Rewind", use_container_width=True):
             st.session_state.replay_idx = max(25, total_bars - 40)
@@ -1271,7 +1262,6 @@ with tab_replay:
             st.session_state.replay_log = []
             st.rerun()
 
-        # Practice BUY / SELL Buttons
         rp1, rp2 = st.columns(2)
         atr_est = max(float((rep_df['High'] - rep_df['Low']).tail(10).mean()), cur_close * 0.003)
         if rp1.button("🟢 PRACTICE BUY / LONG", type="primary", use_container_width=True, key="rep_buy"):
