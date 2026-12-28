@@ -547,35 +547,29 @@ def compute_sniper_targets(df, plan, obs, fvgs, bsl_lvl, ssl_lvl, poc_lvl):
     sw_h, sw_l = float(sub['High'].max()), float(sub['Low'].min())
     sw_rng = max(sw_h - sw_l, cur_p * 0.005)
 
-    # 1. Opposite OB 50% Mean Threshold (MT)
     opp_obs = [o for o in obs if ("Bearish" if is_bull else "Bullish") in o['Type']]
     if opp_obs:
         ob_mt = round((opp_obs[-1]['High'] + opp_obs[-1]['Low']) / 2, 2)
     else:
         ob_mt = round(entry + risk_pts * 2.0, 2) if is_bull else round(entry - risk_pts * 2.0, 2)
 
-    # 2. FVG 50% Consequent Encroachment (CE)
     opp_fvgs = [f for f in fvgs if ("Bearish" if is_bull else "Bullish") in f['Type']]
     if opp_fvgs:
         fvg_ce = round((opp_fvgs[-1]['Top'] + opp_fvgs[-1]['Bottom']) / 2, 2)
     else:
         fvg_ce = round(entry + risk_pts * 1.85, 2) if is_bull else round(entry - risk_pts * 1.85, 2)
 
-    # 3. Fibonacci Extension (-0.272 OTE)
     fib_ext = round(sw_h + 0.272 * sw_rng, 2) if is_bull else round(sw_l - 0.272 * sw_rng, 2)
 
-    # 4. Volume Profile HVN / POC Target
     if poc_lvl and ((is_bull and poc_lvl > entry) or (not is_bull and poc_lvl < entry)):
         vp_hvn = round(float(poc_lvl), 2)
     else:
         vp_hvn = round(entry + risk_pts * 2.2, 2) if is_bull else round(entry - risk_pts * 2.2, 2)
 
-    # 5. Session High/Low Liquidity Pool (BSL/SSL)
     liq_tgt = bsl_lvl if is_bull else ssl_lvl
     if (is_bull and liq_tgt <= entry) or (not is_bull and liq_tgt >= entry):
         liq_tgt = round(entry + risk_pts * 2.5, 2) if is_bull else round(entry - risk_pts * 2.5, 2)
 
-    # Keep valid directional targets for convergence calculation
     raw_targets = [
         ("Order Block Mean Threshold (50% MT)", ob_mt),
         ("FVG Consequent Encroachment (50% CE)", fvg_ce),
@@ -587,7 +581,6 @@ def compute_sniper_targets(df, plan, obs, fvgs, bsl_lvl, ssl_lvl, poc_lvl):
     if not valid_vals:
         valid_vals = [round(entry + risk_pts * 2.0, 2) if is_bull else round(entry - risk_pts * 2.0, 2)]
 
-    # Exact Pinpoint Target = Median of valid institutional targets
     pinpoint = round(float(np.median(valid_vals)), 2)
     t1 = pinpoint
     t2 = round(max(valid_vals) if is_bull else min(valid_vals), 2)
@@ -595,7 +588,6 @@ def compute_sniper_targets(df, plan, obs, fvgs, bsl_lvl, ssl_lvl, poc_lvl):
         t2 = round(t1 + risk_pts * 0.8, 2) if is_bull else round(t1 - risk_pts * 0.8, 2)
     t3 = round(fib_ext if (fib_ext > t2 if is_bull else fib_ext < t2) else (t2 + risk_pts * 0.8 if is_bull else t2 - risk_pts * 0.8), 2)
 
-    # Confluence Density Score (how tightly targets cluster around pinpoint)
     near_cnt = sum(1 for v in valid_vals if abs(v - pinpoint) <= max(risk_pts * 1.2, cur_p * 0.008))
     conf_pct = min(96, 55 + near_cnt * 8)
     dist_pts = round(abs(pinpoint - entry), 2)
@@ -1028,7 +1020,11 @@ with tab_chart:
         if st.session_state.paper_positions:
             st.markdown("##### 🎮 Open Paper Positions")
             for idx_p, pos in enumerate(list(st.session_state.paper_positions)):
-                curr_p = last_price if pos["Symbol"] == symbol else float((get_market_data(pos["Symbol"], "1d", "15m") or df)['Close'].iloc[-1])
+                if pos["Symbol"] == symbol:
+                    curr_p = last_price
+                else:
+                    pos_df = get_market_data(pos["Symbol"], "1d", "15m")
+                    curr_p = float(pos_df['Close'].iloc[-1]) if (pos_df is not None and not pos_df.empty) else pos["Entry"]
                 run_pnl = (curr_p - pos["Entry"]) * pos["Qty"] if pos["Direction"] == "Long" else (pos["Entry"] - curr_p) * pos["Qty"]
                 pcs = get_currency(pos["Symbol"])
                 pc1, pc2 = st.columns([4, 1])
@@ -1175,11 +1171,11 @@ with tab_futures:
         f3.markdown(f'<div class="metric-card"><div class="muted">Confluence</div><div style="color:{ai_color};font-weight:800;">{ai_score}%</div></div>', unsafe_allow_html=True)
 
         ex1, ex2 = st.columns(2)
-        if ex1.button(f"🟢 BUY / LONG FUTURES", type="primary", use_container_width=True, key="fut_buy"):
+        if ex1.button("🟢 BUY / LONG FUTURES", type="primary", use_container_width=True, key="fut_buy"):
             st.session_state.paper_positions.append({"id": f"FUT_{symbol}_{datetime.now().strftime('%H%M%S')}", "Symbol": symbol, "Direction": "Long", "Entry": round(cur_p, 2), "Qty": int(f_qty), "Time": datetime.now().strftime("%d %b %H:%M")})
             st.toast(f"Futures LONG Placed: {symbol}")
             st.rerun()
-        if ex2.button(f"🔴 SHORT FUTURES", use_container_width=True, key="fut_sell"):
+        if ex2.button("🔴 SHORT FUTURES", use_container_width=True, key="fut_sell"):
             st.session_state.paper_positions.append({"id": f"FUT_{symbol}_{datetime.now().strftime('%H%M%S')}", "Symbol": symbol, "Direction": "Short", "Entry": round(cur_p, 2), "Qty": int(f_qty), "Time": datetime.now().strftime("%d %b %H:%M")})
             st.toast(f"Futures SHORT Placed: {symbol}")
             st.rerun()
