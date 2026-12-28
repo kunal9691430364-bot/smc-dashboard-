@@ -52,6 +52,11 @@ st.markdown("""
         background: #111622; border: 1px solid #1f2937;
         border-radius: 14px; padding: 14px 16px; margin-bottom: 12px;
     }
+    .metric-card {
+        background: linear-gradient(145deg, #101624 0%, #0c1018 100%);
+        border: 1px solid #1e293b; border-radius: 12px;
+        padding: 12px 14px; margin-bottom: 10px;
+    }
     .news-card {
         background: #111622; border: 1px solid #1e293b;
         border-left: 3px solid #818cf8;
@@ -95,9 +100,15 @@ st.markdown("""
         padding: 10px 14px; margin-bottom: 8px;
         display: flex; justify-content: space-between; align-items: center;
     }
+    .checklist-box {
+        background: #0f1523; border: 1px solid #26324d;
+        border-radius: 12px; padding: 14px 16px; margin: 10px 0;
+        line-height: 1.85; font-size: 13.5px;
+    }
     .muted { color: #8b949e; font-size: 12px; }
     .green-txt { color: #34d399; font-weight: 700; }
     .red-txt { color: #f87171; font-weight: 700; }
+    .amber-txt { color: #fbbf24; font-weight: 700; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -150,6 +161,15 @@ def map_to_tv_symbol(sym):
 def map_to_tv_interval(tf):
     return {"5m": "5", "15m": "15", "30m": "30", "1h": "60", "1d": "D"}.get(tf, "15")
 
+def fmt_compact(val):
+    av = abs(val)
+    sign = "+" if val > 0 else ("-" if val < 0 else "")
+    if av >= 1_000_000:
+        return f"{sign}{av/1_000_000:.2f}M"
+    if av >= 1_000:
+        return f"{sign}{av/1_000:.1f}K"
+    return f"{sign}{av:.1f}"
+
 # --- TELEGRAM ALERTS ---
 def send_telegram_alert(bot_token, chat_id, message):
     if not bot_token or not chat_id:
@@ -161,7 +181,7 @@ def send_telegram_alert(bot_token, chat_id, message):
     except Exception as e:
         return False, str(e)
 
-# 1. Data Fetching + Indicators
+# 1. Data Fetching + Indicators + CVD Order Flow
 @st.cache_data(ttl=45)
 def get_market_data(symbol, period, interval):
     try:
@@ -175,6 +195,7 @@ def get_market_data(symbol, period, interval):
         df.rename(columns={time_col: 'Time'}, inplace=True)
 
         df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
+        df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
 
         delta = df['Close'].diff()
         gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
@@ -187,6 +208,16 @@ def get_market_data(symbol, period, interval):
         else:
             df['Volume'] = 0
             df['Vol_MA20'] = 0
+
+        # Cumulative Volume Delta (CVD) Approximation from OHLCV
+        candle_range = (df['High'] - df['Low']).replace(0, np.nan)
+        buy_ratio = ((df['Close'] - df['Low']) - (df['High'] - df['Close'])) / candle_range
+        buy_ratio = buy_ratio.fillna(0.0)
+        if df['Volume'].sum() > 0:
+            df['Vol_Delta'] = buy_ratio * df['Volume']
+        else:
+            df['Vol_Delta'] = buy_ratio * 1000.0
+        df['CVD'] = df['Vol_Delta'].cumsum()
         return df
     except Exception:
         return None
@@ -344,6 +375,16 @@ def get_premium_discount(df, lookback=50):
     zone = "DISCOUNT (Buy Zone) 🟢" if curr <= eq else "PREMIUM (Sell Zone) 🔴"
     return sh, sl, eq, zone
 
+def compute_liquidity_pools(df, lookback=45):
+    sub = df.tail(lookback)
+    bsl_level = round(float(sub['High'].max()), 2)
+    ssl_level = round(float(sub['Low'].min()), 2)
+    curr = float(df['Close'].iloc[-1])
+    recent_5 = df.tail(5)
+    bsl_swept = bool((recent_5['High'].max() >= bsl_level * 0.999) and (curr < bsl_level))
+    ssl_swept = bool((recent_5['Low'].min() <= ssl_level * 1.001) and (curr > ssl_level))
+    return bsl_level, ssl_level, bsl_swept, ssl_swept
+
 def compute_ai_setup_rating(plan, mtf, fvgs, struct_events, sweeps, last_rsi, pd_zone):
     if not plan:
         return 25, "AVOID ❌", "#f87171", ["OB aur 50 EMA trend align nahi hain"]
@@ -400,7 +441,7 @@ def evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym, sniper_
         return False, issues
     return True, [f"Risk {curr_sym}{plan['risk_amt']:,.0f} safe", f"R:R 1:{rr1} OK", f"Qty {plan['qty']} approved"]
 
-# --- TIME MACHINE (10,000x MONTE CARLO SIMULATOR) ---
+# --- TIME MACHINE & 60-CANDLE FUTURE PROJECTION ---
 def run_time_machine(df, entry, sl, target, is_long=True, n_sims=10000, horizon_bars=25):
     returns = df['Close'].pct_change().dropna().values
     if len(returns) < 10 or entry <= 0:
@@ -424,7 +465,13 @@ def run_time_machine(df, entry, sl, target, is_long=True, n_sims=10000, horizon_
     o_pct = round((still_open / n_sims) * 100, 1)
 
     verdict = "FAVORABLE EDGE 🟢" if t_pct >= s_pct + 8 else ("POOR ODDS 🔴" if s_pct >= t_pct + 8 else "COIN FLIP 🟡")
-    return {"target_pct": t_pct, "stop_pct": s_pct, "open_pct": o_pct, "verdict": verdict, "sample_paths": paths[:30]}
+    return {
+        "target_pct": t_pct, "stop_pct": s_pct, "open_pct": o_pct,
+        "verdict": verdict, "sample_paths": paths[:25],
+        "p85": np.percentile(paths, 85, axis=0),
+        "p50": np.percentile(paths, 50, axis=0),
+        "p15": np.percentile(paths, 15, axis=0)
+    }
 
 def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2, use_conf_filter=False):
     last_price = float(df['Close'].iloc[-1])
@@ -505,14 +552,6 @@ def run_smc_backtest(df, rr_target, capital, risk_pct):
         trades.append({"Time": str(ob['Time'])[:16], "Type": direction, "Entry": entry, "SL": sl, f"Target (1:{rr_target})": target, "Result": result, "Est. P&L": round(pnl, 2)})
     return pd.DataFrame(trades)
 
-def make_mini_sparkline(df, is_bull=True):
-    sub = df.tail(30)
-    color = "#34d399" if is_bull else "#f87171"
-    fill = "rgba(52, 211, 153, 0.12)" if is_bull else "rgba(248, 113, 113, 0.12)"
-    fig = go.Figure(go.Scatter(x=list(range(len(sub))), y=sub['Close'], mode='lines', line=dict(color=color, width=2), fill='tozeroy', fillcolor=fill))
-    fig.update_layout(template="plotly_dark", height=90, margin=dict(l=0, r=0, t=5, b=0), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", xaxis=dict(visible=False), yaxis=dict(visible=False), showlegend=False)
-    return fig
-
 # --- SIDEBAR CONTROLS ---
 st.sidebar.title("⚙️ OrderBlock Controls")
 col_tf, col_pd = st.sidebar.columns(2)
@@ -522,7 +561,7 @@ with col_pd:
     period_options = ["1d", "5d", "1mo"] if interval in ["5m", "15m", "30m"] else ["1mo", "3mo", "6mo", "1y"]
     period = st.selectbox("Data Period", period_options, index=1 if len(period_options) > 1 else 0)
 
-chart_height = st.sidebar.slider("📏 Chart Height (px)", 480, 900, 620, 20)
+chart_height = st.sidebar.slider("📏 Chart Height (px)", 480, 900, 600, 20)
 chart_candles = st.sidebar.slider("SMC Chart Zoom (Candles)", 30, 150, 65, 5)
 live_sector_refresh = st.sidebar.toggle("🔴 Auto-Update Sectors (60s)", value=True)
 
@@ -594,11 +633,14 @@ ticker_html = """
 """
 components.html(ticker_html, height=48)
 
-tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
+# --- TABS (ADDED FUTURES & ORDER FLOW + LIQUIDITY MAP) ---
+tab_home, tab_chart, tab_futures, tab_liq, tab_scan, tab_bt, tab_risk, tab_journal, tab_news = st.tabs([
     "🔥 Live Market",
-    "📺 Chart & Paper Trade",
+    "📊 SMC Chart",
+    "🔮 Futures & Order Flow",
+    "🗺️ Liquidity Map",
     "🔍 Scanner",
-    "⏳ Time Machine & Backtest",
+    "⏳ Time Machine",
     "🛡️ Risk",
     "📓 Journal",
     "📰 News"
@@ -612,6 +654,16 @@ symbol_map = {
     "Bank Nifty (^NSEBANK)": "^NSEBANK",
     "Nifty 50 (^NSEI)": "^NSEI"
 }
+
+# Shared defaults
+df = None
+plan = None
+fvgs, obs, struct_events, sweeps = [], [], [], []
+mtf = {"1H Trend": "N/A", "1D Trend": "N/A"}
+pd_high, pd_low, pd_eq, pd_zone = 0.0, 0.0, 0.0, "N/A"
+ai_score, ai_grade, ai_color, ai_reasons = 0, "WAIT", "#94a3b8", []
+last_price, trend, last_rsi = 0.0, "N/A", 50.0
+symbol, curr_sym = "BTC-USD", "$"
 
 # ==========================================
 # TAB 1: REAL-TIME TRADINGVIEW HEATMAP + SECTOR FLOW
@@ -739,7 +791,7 @@ with tab_home:
         render_sector_board()
 
 # ==========================================
-# TAB 2: TRADINGVIEW LIVE + FULL SMC PRO CHART + SNIPER GATE + PAPER TRADE
+# TAB 2: TRADINGVIEW LIVE + FULL SMC PRO CHART + PAPER TRADE
 # ==========================================
 with tab_chart:
     c_top1, c_top2 = st.columns([2, 2])
@@ -752,7 +804,6 @@ with tab_chart:
     curr_sym = get_currency(symbol)
 
     df = get_market_data(symbol, period, interval)
-    plan = None
     if df is not None and len(df) > 10:
         fvgs = detect_fvg(df)
         obs = detect_order_blocks(df)
@@ -774,7 +825,6 @@ with tab_chart:
         </div>
         """, unsafe_allow_html=True)
 
-        # --- PASS / BLOCK RISK + SNIPER GATE ---
         gate_ok, gate_notes = evaluate_risk_gate(plan, capital, max_daily_loss_pct, rr1, curr_sym, sniper_mode=sniper_mode, ai_score=ai_score)
         gate_cls = "gate-pass" if gate_ok else "gate-block"
         gate_lbl = "🚦 SNIPER GATE: PASS 🟢" if gate_ok else "🚦 SNIPER GATE: BLOCK 🔴"
@@ -850,7 +900,6 @@ with tab_chart:
                         st.toast("Trade Closed & Saved to Journal!")
                         st.rerun()
 
-    # --- CHART DISPLAY ---
     if chart_view == "📺 TradingView Live":
         tv_sym = map_to_tv_symbol(symbol)
         tv_tf = map_to_tv_interval(interval)
@@ -983,7 +1032,299 @@ with tab_chart:
             st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 # ==========================================
-# TAB 3: MULTI-MARKET SCANNER
+# TAB 3: 🔮 FUTURES & ORDER FLOW (60-CANDLE PROJECTION + CVD)
+# ==========================================
+with tab_futures:
+    st.markdown(f"#### 🔮 FUTURE PRICE PROJECTION (60 CANDLES) — `{symbol}`")
+    if df is not None and len(df) > 25:
+        hist_n = 40
+        fut_n = 60
+        hist_df = df.tail(hist_n).copy().reset_index(drop=True)
+        cur_p = float(hist_df['Close'].iloc[-1])
+
+        is_long_f = True if (not plan or "BUY" in plan['direction']) else False
+        f_entry = float(plan['entry']) if plan else round(cur_p, 2)
+        f_sl = float(plan['sl']) if plan else round(cur_p * (0.99 if is_long_f else 1.01), 2)
+        f_target = float(plan['t1']) if plan else round(cur_p * (1.02 if is_long_f else 0.98), 2)
+        f_qty = plan['qty'] if (plan and plan['qty'] > 0) else 50
+
+        sim60 = run_time_machine(df, cur_p, f_sl, f_target, is_long=is_long_f, n_sims=5000, horizon_bars=fut_n)
+
+        if sim60:
+            x_hist = list(range(hist_n))
+            x_fut = list(range(hist_n - 1, hist_n - 1 + fut_n + 1))
+            p85 = np.insert(sim60["p85"], 0, cur_p)
+            p50 = np.insert(sim60["p50"], 0, cur_p)
+            p15 = np.insert(sim60["p15"], 0, cur_p)
+
+            proj_fig = go.Figure()
+            proj_fig.add_trace(go.Candlestick(
+                x=x_hist, open=hist_df['Open'], high=hist_df['High'],
+                low=hist_df['Low'], close=hist_df['Close'], name='Live Price',
+                increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
+            ))
+
+            # Shaded projection cone
+            proj_fig.add_trace(go.Scatter(x=x_fut, y=p85, mode='lines', line=dict(color='#34d399', dash='dash', width=1.8), name='Bullish Envelope (85%)'))
+            proj_fig.add_trace(go.Scatter(x=x_fut, y=p15, mode='lines', line=dict(color='#60a5fa', dash='dash', width=1.5), fill='tonexty', fillcolor='rgba(16, 185, 129, 0.12)', name='Lower Envelope (15%)'))
+            proj_fig.add_trace(go.Scatter(x=x_fut, y=p50, mode='lines', line=dict(color='#818cf8', width=2.2), name='Median Path'))
+
+            for sp in sim60["sample_paths"][:6]:
+                proj_fig.add_trace(go.Scatter(x=x_fut, y=np.insert(sp, 0, cur_p), mode='lines', line=dict(color='rgba(96, 165, 250, 0.25)', width=1), showlegend=False))
+
+            proj_fig.add_vline(x=hist_n - 1, line_dash="dot", line_color="#94a3b8")
+            proj_fig.add_hline(y=f_target, line_dash="dot", line_color="#34d399", annotation_text=f"TARGET: {f_target} ({sim60['target_pct']}%)", annotation_position="top right", annotation_font_size=10)
+            proj_fig.add_hline(y=cur_p, line_dash="dot", line_color="#60a5fa", annotation_text=f"CURRENT: {round(cur_p, 2)}", annotation_position="top left", annotation_font_size=10)
+            proj_fig.add_hline(y=f_sl, line_dash="dot", line_color="#f87171", annotation_text=f"SL: {f_sl} ({sim60['stop_pct']}% Risk)", annotation_position="bottom right", annotation_font_size=10)
+
+            proj_fig.update_layout(
+                template="plotly_dark", height=420, paper_bgcolor="#0b0f18", plot_bgcolor="#0e131d",
+                margin=dict(l=8, r=8, t=20, b=15), xaxis_rangeslider_visible=False,
+                xaxis=dict(title="Historical Candles  |  60 Future Candles Projection", showgrid=False, showticklabels=False),
+                yaxis=dict(side="right", gridcolor="#1f2937"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0, font=dict(size=10))
+            )
+            st.plotly_chart(proj_fig, use_container_width=True, config={"displayModeBar": False})
+
+            # Probability badges row
+            pb1, pb2, pb3 = st.columns(3)
+            pb1.markdown(f'<div class="ob-card-bull"><div class="muted">CONTINUATION / TARGET PATH</div><div class="green-txt" style="font-size:18px;">{sim60["target_pct"]}% 🎯</div></div>', unsafe_allow_html=True)
+            pb2.markdown(f'<div class="ob-card-neutral"><div class="muted">SIDEWAYS / OPEN</div><div class="amber-txt" style="font-size:18px;">{sim60["open_pct"]}% ⏳</div></div>', unsafe_allow_html=True)
+            pb3.markdown(f'<div class="ob-card-bear"><div class="muted">SL HIT RISK</div><div class="red-txt" style="font-size:18px;">{sim60["stop_pct"]}% 🛑</div></div>', unsafe_allow_html=True)
+
+        # --- FUTURES & ORDER FLOW DATA CARDS ---
+        st.markdown("#### 📊 FUTURES & ORDER FLOW DATA")
+        cvd_recent = float(df['Vol_Delta'].tail(15).sum())
+        vol_now = float(df['Volume'].tail(10).mean())
+        vol_avg = float(df['Vol_MA20'].iloc[-1]) if float(df['Vol_MA20'].iloc[-1]) > 0 else 1.0
+        vol_chg_pct = round(((vol_now - vol_avg) / vol_avg) * 100, 1) if df['Volume'].sum() > 0 else 0.0
+        ema_spread = round(cur_p - float(df['EMA20'].iloc[-1]), 2)
+
+        buildup_lbl = "LONG BUILD-UP 🟢" if (ema_spread >= 0 and cvd_recent >= 0) else ("SHORT BUILD-UP 🔴" if (ema_spread < 0 and cvd_recent < 0) else "MIXED / CHOPPY 🟡")
+        flow_lbl = "Institutions Aggressive Buying ⚡" if cvd_recent > 0 else "Institutions Selling Pressure ⚡"
+        cvd_cls = "green-txt" if cvd_recent >= 0 else "red-txt"
+
+        f1, f2 = st.columns(2)
+        with f1:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">Volume / Activity Momentum</div>
+                <div style="font-size:18px; font-weight:800; margin-top:4px;">{fmt_compact(vol_now)} <span class="{'green-txt' if vol_chg_pct>=0 else 'red-txt'}">({vol_chg_pct:+.1f}%)</span></div>
+                <div class="muted" style="margin-top:4px;">Status: <b>{buildup_lbl}</b></div>
+            </div>""", unsafe_allow_html=True)
+        with f2:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">CVD (Cumulative Volume Delta - 15 Bars)</div>
+                <div class="{cvd_cls}" style="font-size:18px; margin-top:4px;">{fmt_compact(cvd_recent)}</div>
+                <div class="muted" style="margin-top:4px;">{flow_lbl}</div>
+            </div>""", unsafe_allow_html=True)
+
+        f3, f4, f5 = st.columns(3)
+        with f3:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">EMA20 Momentum Basis</div>
+                <div class="{'green-txt' if ema_spread>=0 else 'red-txt'}" style="font-size:16px; margin-top:4px;">{ema_spread:+.2f} pts</div>
+                <div class="muted">{'Bullish Premium' if ema_spread>=0 else 'Bearish Discount'}</div>
+            </div>""", unsafe_allow_html=True)
+        with f4:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">Order Flow Delta</div>
+                <div style="font-size:14px; font-weight:700; margin-top:6px;">{flow_lbl}</div>
+            </div>""", unsafe_allow_html=True)
+        with f5:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">Futures Confluence Score</div>
+                <div style="font-size:17px; font-weight:800; color:{ai_color}; margin-top:4px;">{ai_score}% ({ai_grade})</div>
+            </div>""", unsafe_allow_html=True)
+
+        # --- FUTURES SMC SIGNAL + 1-CLICK EXECUTION ---
+        st.markdown("#### 🚨 FUTURES SMC SIGNALS")
+        setup_hdr = f"{'BUY LONG' if is_long_f else 'SELL SHORT'} SETUP ({symbol})"
+        card_cls = "ob-card-bull" if is_long_f else "ob-card-bear"
+        st.markdown(f"""
+        <div class="{card_cls}">
+            <div style="font-weight:800; margin-bottom:8px;">{setup_hdr}</div>
+            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+                <div><div class="muted">Entry</div><b>{curr_sym}{f_entry:,.2f}</b></div>
+                <div><div class="muted">Target</div><b class="green-txt">{curr_sym}{f_target:,.2f}</b></div>
+                <div><div class="muted">SL</div><b class="red-txt">{curr_sym}{f_sl:,.2f}</b></div>
+                <div><div class="muted">R:R</div><b>1:{rr1}</b></div>
+                <div><div class="muted">Suggested Qty</div><b>{f_qty}</b></div>
+            </div>
+        </div>""", unsafe_allow_html=True)
+
+        ex1, ex2 = st.columns(2)
+        if ex1.button(f"🟢 BUY / LONG FUTURES ({symbol})", use_container_width=True, key="fut_buy"):
+            st.session_state.paper_positions.append({
+                "id": f"FUT_{symbol}_{datetime.now().strftime('%H%M%S')}",
+                "Symbol": symbol, "Direction": "Long", "Entry": round(cur_p, 2),
+                "Qty": int(f_qty), "Time": datetime.now().strftime("%d %b %H:%M")
+            })
+            st.toast(f"Futures LONG Paper Trade Placed: {symbol} x {f_qty}")
+            st.rerun()
+        if ex2.button(f"🔴 SHORT FUTURES ({symbol})", use_container_width=True, key="fut_sell"):
+            st.session_state.paper_positions.append({
+                "id": f"FUT_{symbol}_{datetime.now().strftime('%H%M%S')}",
+                "Symbol": symbol, "Direction": "Short", "Entry": round(cur_p, 2),
+                "Qty": int(f_qty), "Time": datetime.now().strftime("%d %b %H:%M")
+            })
+            st.toast(f"Futures SHORT Paper Trade Placed: {symbol} x {f_qty}")
+            st.rerun()
+    else:
+        st.info("Data load hone ke liye pehle **📊 SMC Chart** tab mein valid symbol select karein.")
+
+# ==========================================
+# TAB 4: 🗺️ LIQUIDITY MAP (STOP-HUNT POOLS + SNIPER CHECKLIST)
+# ==========================================
+with tab_liq:
+    st.markdown(f"#### 🌊 INSTITUTIONAL LIQUIDITY HEATMAP (STOP-HUNT POOLS) — `{symbol}`")
+    if df is not None and len(df) > 20:
+        liq_df = df.tail(55).copy()
+        time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
+        liq_df['Time_Str'] = pd.to_datetime(liq_df['Time']).dt.strftime(time_fmt)
+        l_first, l_last = liq_df['Time_Str'].iloc[0], liq_df['Time_Str'].iloc[-1]
+
+        bsl_lvl, ssl_lvl, bsl_swept, ssl_swept = compute_liquidity_pools(df)
+        _, _, poc_lvl = calculate_volume_profile(liq_df)
+        price_span = max(bsl_lvl - ssl_lvl, float(liq_df['Close'].iloc[-1]) * 0.005)
+        band_h = price_span * 0.055
+
+        liq_fig = go.Figure(data=[go.Candlestick(
+            x=liq_df['Time_Str'], open=liq_df['Open'], high=liq_df['High'],
+            low=liq_df['Low'], close=liq_df['Close'], name='Price',
+            increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
+        )])
+
+        # Glowing BSL Pool (Red/Orange above swing high)
+        liq_fig.add_shape(type="rect", x0=l_first, x1=l_last, y0=bsl_lvl - band_h * 0.5, y1=bsl_lvl + band_h,
+                          fillcolor="rgba(239, 68, 68, 0.28)", line=dict(color="rgba(249, 115, 22, 0.85)", width=1.2))
+        liq_fig.add_hline(y=bsl_lvl, line_dash="dot", line_color="#fb923c",
+                          annotation_text=f"🔴 BSL POOL: {bsl_lvl} ({'SWEPT ✅' if bsl_swept else 'HEAVY STOP CLUSTER'})",
+                          annotation_position="top right", annotation_font_size=10)
+
+        # Glowing SSL Pool (Green/Cyan below swing low)
+        liq_fig.add_shape(type="rect", x0=l_first, x1=l_last, y0=ssl_lvl - band_h, y1=ssl_lvl + band_h * 0.5,
+                          fillcolor="rgba(16, 185, 129, 0.26)", line=dict(color="rgba(45, 212, 191, 0.85)", width=1.2))
+        liq_fig.add_hline(y=ssl_lvl, line_dash="dot", line_color="#2dd4bf",
+                          annotation_text=f"🟢 SSL POOL: {ssl_lvl} ({'SWEEP COMPLETED ✅' if ssl_swept else 'STOP CLUSTER'})",
+                          annotation_position="bottom right", annotation_font_size=10)
+
+        # Latest FVG Retest Zone
+        if fvgs:
+            lf = fvgs[-1]
+            liq_fig.add_shape(type="rect", x0=l_first, x1=l_last, y0=lf['Bottom'], y1=lf['Top'],
+                              fillcolor="rgba(251, 191, 36, 0.16)", line=dict(color="rgba(251, 191, 36, 0.6)", width=1))
+
+        # POC Line
+        if poc_lvl:
+            liq_fig.add_hline(y=poc_lvl, line_dash="dash", line_color="#eab308",
+                              annotation_text=f"POC: {poc_lvl}", annotation_position="bottom left", annotation_font_size=10)
+
+        liq_fig.update_layout(
+            template="plotly_dark", height=420, paper_bgcolor="#0b0f18", plot_bgcolor="#0e131d",
+            xaxis_type="category", xaxis=dict(nticks=6, showgrid=False),
+            yaxis=dict(side="right", gridcolor="#1f2937"),
+            xaxis_rangeslider_visible=False, margin=dict(l=8, r=8, t=20, b=15), showlegend=False
+        )
+        st.plotly_chart(liq_fig, use_container_width=True, config={"displayModeBar": False})
+
+        # --- LIQUIDITY SWEEPS & ORDER BOOK METRICS ---
+        st.markdown("#### 💧 LIQUIDITY SWEEPS & ORDER FLOW METRICS")
+        cvd_val = float(df['Vol_Delta'].tail(15).sum())
+        lm1, lm2, lm3 = st.columns(3)
+        with lm1:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">BSL Hunt Status (Upside)</div>
+                <div style="font-size:17px; font-weight:800; margin-top:4px;">{curr_sym}{bsl_lvl:,.2f} <span class="{'green-txt' if bsl_swept else 'amber-txt'}">({'SWEPT ✅' if bsl_swept else 'PENDING'})</span></div>
+                <div class="muted">Buy Stop Liquidity Cluster</div>
+            </div>""", unsafe_allow_html=True)
+        with lm2:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">SSL Hunt Status (Downside)</div>
+                <div style="font-size:17px; font-weight:800; margin-top:4px;">{curr_sym}{ssl_lvl:,.2f} <span class="{'green-txt' if ssl_swept else 'amber-txt'}">({'SWEPT ✅' if ssl_swept else 'PENDING'})</span></div>
+                <div class="muted">Sell Stop Liquidity Cluster</div>
+            </div>""", unsafe_allow_html=True)
+        with lm3:
+            st.markdown(f"""
+            <div class="metric-card">
+                <div class="muted">Cumulative Volume Delta (CVD)</div>
+                <div class="{'green-txt' if cvd_val>=0 else 'red-txt'}" style="font-size:17px; margin-top:4px;">{fmt_compact(cvd_val)}</div>
+                <div class="muted">{'Institutional Buying Absorption 🟢' if cvd_val>=0 else 'Institutional Selling Pressure 🔴'}</div>
+            </div>""", unsafe_allow_html=True)
+
+        # --- SNIPER A+ 5-POINT CONFLUENCE CHECKLIST ---
+        st.markdown("#### 🎯 SNIPER A+ CONFLUENCE CHECKLIST")
+        is_bull_bias = True if (plan and "BUY" in plan['direction']) or (not plan and "BULLISH" in trend) else False
+
+        chk_mtf = ("BULLISH" in mtf.get("1H Trend", "") and "BULLISH" in mtf.get("1D Trend", "")) if is_bull_bias else ("BEARISH" in mtf.get("1H Trend", "") and "BEARISH" in mtf.get("1D Trend", ""))
+        chk_sweep = (ssl_swept or any(s['Dir'] == "up" for s in sweeps[-2:])) if is_bull_bias else (bsl_swept or any(s['Dir'] == "down" for s in sweeps[-2:]))
+        chk_zone = ("DISCOUNT" in pd_zone) if is_bull_bias else ("PREMIUM" in pd_zone)
+        chk_ob_fvg = bool(plan and fvgs and (("BUY" in plan['direction'] and "Bullish" in fvgs[-1]['Type']) or ("SELL" in plan['direction'] and "Bearish" in fvgs[-1]['Type'])))
+        chk_cvd = (cvd_val > 0) if is_bull_bias else (cvd_val < 0)
+
+        checks = [
+            (chk_mtf, f"High Timeframe Alignment (1H: {mtf.get('1H Trend')} | 1D: {mtf.get('1D Trend')})"),
+            (chk_sweep, "Liquidity Swept (SSL/BSL Stop Hunt Completed)"),
+            (chk_zone, f"Price in Optimal Zone ({pd_zone})"),
+            (chk_ob_fvg, "Order Block + FVG Confluence Confirmed"),
+            (chk_cvd, f"CVD Order Flow Aligned ({fmt_compact(cvd_val)})")
+        ]
+        passed_cnt = sum(1 for ok, _ in checks if ok)
+        checklist_score = int((passed_cnt / 5) * 100)
+        rating_txt = "A+ SNIPER 🔥" if checklist_score >= 80 else ("B GRADE 👍" if checklist_score >= 60 else "WAIT / LOW CONFLUENCE ⚠️")
+        rating_clr = "#34d399" if checklist_score >= 80 else ("#60a5fa" if checklist_score >= 60 else "#fbbf24")
+
+        chk_html = ""
+        for ok, label in checks:
+            icon = "✅" if ok else "⬜"
+            status_tag = '<span class="green-txt">CONFIRMED</span>' if ok else '<span class="muted">PENDING</span>'
+            chk_html += f"<div>{icon} {label} — {status_tag}</div>"
+
+        st.markdown(f"""
+        <div class="checklist-box">
+            {chk_html}
+            <div style="margin-top:10px; padding-top:8px; border-top:1px solid #1e293b; font-size:15px;">
+                🎯 <b>SETUP RATING:</b> <span style="color:{rating_clr}; font-weight:800;">{rating_txt} ({checklist_score}% Score)</span>
+            </div>
+        </div>""", unsafe_allow_html=True)
+
+        # --- RISK & EXECUTION PANEL ---
+        st.markdown("#### 🛡️ RISK & EXECUTION PANEL")
+        s_entry = float(plan['entry']) if plan else round(last_price, 2)
+        s_target = bsl_lvl if is_bull_bias else ssl_lvl
+        s_sl = float(plan['sl']) if plan else (ssl_lvl if is_bull_bias else bsl_lvl)
+        s_qty = plan['qty'] if (plan and plan['qty'] > 0) else 25
+
+        st.markdown(f"""
+        <div class="{'ob-card-bull' if is_bull_bias else 'ob-card-bear'}">
+            <b>{'BUY LONG' if is_bull_bias else 'SELL SHORT'} SNIPER SETUP:</b>
+            Entry <b>{curr_sym}{s_entry:,.2f}</b> | Liquidity Target <b>{curr_sym}{s_target:,.2f}</b> | SL <b>{curr_sym}{s_sl:,.2f}</b> | Qty <b>{s_qty}</b>
+        </div>""", unsafe_allow_html=True)
+
+        sn1, sn2 = st.columns(2)
+        if sn1.button("🟢 EXECUTE SNIPER ENTRY (Paper)", use_container_width=True, key="sniper_exec"):
+            st.session_state.paper_positions.append({
+                "id": f"SNIPER_{symbol}_{datetime.now().strftime('%H%M%S')}",
+                "Symbol": symbol, "Direction": "Long" if is_bull_bias else "Short",
+                "Entry": round(last_price, 2), "Qty": int(s_qty),
+                "Time": datetime.now().strftime("%d %b %H:%M")
+            })
+            st.toast(f"Sniper Entry Executed: {symbol} x {s_qty}")
+            st.rerun()
+        if sn2.button("🔄 RE-EVALUATE LIQUIDITY", use_container_width=True, key="sniper_reeval"):
+            st.cache_data.clear()
+            st.rerun()
+    else:
+        st.info("Data load hone ke liye pehle **📊 SMC Chart** tab mein valid symbol select karein.")
+
+# ==========================================
+# TAB 5: MULTI-MARKET SCANNER
 # ==========================================
 with tab_scan:
     st.subheader(f"🔍 Multi-Market SMC Scanner ({interval})")
@@ -1024,7 +1365,7 @@ with tab_scan:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 4: TIME MACHINE (10,000x ODDS SIMULATOR) + SMC BACKTESTER
+# TAB 6: TIME MACHINE (10,000x ODDS SIMULATOR) + SMC BACKTESTER
 # ==========================================
 with tab_bt:
     st.subheader(f"⏳ Time Machine — 10,000x Odds Simulator ({symbol})")
@@ -1081,7 +1422,7 @@ with tab_bt:
             st.dataframe(bt_df, use_container_width=True, hide_index=True)
 
 # ==========================================
-# TAB 5: RISK & EXIT MANAGER
+# TAB 7: RISK & EXIT MANAGER
 # ==========================================
 with tab_risk:
     st.subheader("🛡️ Risk & Partial Exit Manager")
@@ -1100,7 +1441,7 @@ with tab_risk:
         st.info(f"**T1 ({curr_sym}{t1_p}):** 50% Book ({t_q//2} qty) → SL to Entry\n\n**T2 ({curr_sym}{t2_p}):** Exit rest ({t_q - t_q//2} qty)")
 
 # ==========================================
-# TAB 6: PRO TRADING JOURNAL (LOCAL + CSV)
+# TAB 8: PRO TRADING JOURNAL (LOCAL + CSV)
 # ==========================================
 with tab_journal:
     with st.expander("➕ Manual Trade Add / CSV Restore", expanded=len(st.session_state.journal) == 0):
@@ -1193,10 +1534,10 @@ with tab_journal:
             st.session_state.journal = []
             st.rerun()
     else:
-        st.info("Abhi journal khali hai. Chart tab se 1-Click Paper Trade karo ya upar se trade add karo!")
+        st.info("Abhi journal khali hai. Chart, Futures, ya Liquidity Map tab se 1-Click Paper Trade karo!")
 
 # ==========================================
-# TAB 7: LIVE MARKET NEWS
+# TAB 9: LIVE MARKET NEWS
 # ==========================================
 with tab_news:
     st.subheader("📰 Live Market & Crypto News")
