@@ -7,18 +7,26 @@ import requests
 
 # Page Configuration
 st.set_page_config(
-    page_title="SMC Pro Trading Dashboard & Telegram Alerts",
+    page_title="SMC Pro Trading Terminal (NSE/BSE + USD Global)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-DEFAULT_WATCHLIST = [
+# Watchlists
+INDIA_WATCHLIST = [
     "^NSEI", "^NSEBANK", "^BSESN",
     "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS",
     "INFY.NS", "TCS.NS", "BHARTIARTL.NS", "ITC.NS",
     "LT.NS", "AXISBANK.NS", "KOTAKBANK.NS", "TATAMOTORS.NS",
     "M&M.NS", "SUNPHARMA.NS", "BAJFINANCE.NS"
+]
+
+USD_WATCHLIST = [
+    "^GSPC", "^NDX", "^DJI",
+    "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "GOOGL",
+    "GC=F", "CL=F", "EURUSD=X", "USDINR=X",
+    "BTC-USD", "ETH-USD", "SOL-USD"
 ]
 
 INDEX_FO_CONFIG = {
@@ -39,11 +47,7 @@ def send_telegram_alert(bot_token, chat_id, message):
     if not bot_token or not chat_id:
         return False, "Bot Token ya Chat ID missing hai."
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message,
-        "parse_mode": "Markdown"
-    }
+    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
     try:
         res = requests.post(url, json=payload, timeout=10)
         if res.status_code == 200:
@@ -65,7 +69,6 @@ def get_market_data(symbol, period, interval):
         time_col = 'Datetime' if 'Datetime' in df.columns else 'Date'
         df.rename(columns={time_col: 'Time'}, inplace=True)
 
-        # 50 EMA & RSI 14
         df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
         delta = df['Close'].diff()
         gain = delta.clip(lower=0).rolling(14).mean()
@@ -96,7 +99,7 @@ def get_pdh_pdl(df):
         unique_dates = temp['DateOnly'].unique()
         if len(unique_dates) >= 2:
             prev_day = temp[temp['DateOnly'] == unique_dates[-2]]
-            return round(float(prev_day['High'].max()), 2), round(float(prev_day['Low'].min()), 2)
+            return round(float(prev_day['High'].max()), 4), round(float(prev_day['Low'].min()), 4)
     except Exception:
         pass
     return None, None
@@ -117,10 +120,10 @@ def detect_bos(df, lookback=5):
             last_sl = lows[i]
 
         if last_sh and closes[i] > last_sh:
-            bos_list.append({'Type': 'Bullish BOS', 'Time': times[i], 'Price': round(float(last_sh), 2)})
+            bos_list.append({'Type': 'Bullish BOS', 'Time': times[i], 'Price': round(float(last_sh), 4)})
             last_sh = None
         elif last_sl and closes[i] < last_sl:
-            bos_list.append({'Type': 'Bearish BOS', 'Time': times[i], 'Price': round(float(last_sl), 2)})
+            bos_list.append({'Type': 'Bearish BOS', 'Time': times[i], 'Price': round(float(last_sl), 4)})
             last_sl = None
     return bos_list[-4:]
 
@@ -132,15 +135,15 @@ def detect_fvg(df, max_fvgs=5):
             fvgs.append({
                 'Type': 'Bullish FVG',
                 'Time': df['Time'].iloc[i-1],
-                'Top': round(float(df['Low'].iloc[i]), 2),
-                'Bottom': round(float(df['High'].iloc[i-2]), 2)
+                'Top': round(float(df['Low'].iloc[i]), 4),
+                'Bottom': round(float(df['High'].iloc[i-2]), 4)
             })
         elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
             fvgs.append({
                 'Type': 'Bearish FVG',
                 'Time': df['Time'].iloc[i-1],
-                'Top': round(float(df['Low'].iloc[i-2]), 2),
-                'Bottom': round(float(df['High'].iloc[i]), 2)
+                'Top': round(float(df['Low'].iloc[i-2]), 4),
+                'Bottom': round(float(df['High'].iloc[i]), 4)
             })
     return fvgs[-max_fvgs:]
 
@@ -155,20 +158,20 @@ def detect_order_blocks(df, max_obs=4):
                 obs.append({
                     'Type': 'Bullish OB',
                     'Time': curr['Time'],
-                    'High': round(float(curr['High']), 2),
-                    'Low': round(float(curr['Low']), 2)
+                    'High': round(float(curr['High']), 4),
+                    'Low': round(float(curr['Low']), 4)
                 })
         elif curr['Close'] > curr['Open'] and nxt['Close'] < nxt['Open']:
             if nxt['Close'] < curr['Low'] and (nxt['Open'] - nxt['Close']) > 1.5 * (curr['Close'] - curr['Open']):
                 obs.append({
                     'Type': 'Bearish OB',
                     'Time': curr['Time'],
-                    'High': round(float(curr['High']), 2),
-                    'Low': round(float(curr['Low']), 2)
+                    'High': round(float(curr['High']), 4),
+                    'Low': round(float(curr['Low']), 4)
                 })
     return obs[-max_obs:]
 
-# F&O ATM Strike Helper
+# F&O ATM Strike Helper (India Indices)
 def get_fo_suggestion(symbol, spot_price, direction):
     if symbol not in INDEX_FO_CONFIG:
         return None
@@ -183,6 +186,7 @@ def generate_trade_plan(df, obs, fvgs, bos_list, htf_trend, symbol, capital, ris
     last_ema = float(df['EMA50'].iloc[-1])
     last_rsi = float(df['RSI'].iloc[-1]) if pd.notna(df['RSI'].iloc[-1]) else 50.0
     trend = "BULLISH 🟢" if last_price > last_ema else "BEARISH 🔴"
+    decimals = 4 if last_price < 10 else 2
 
     if not obs:
         return None, last_price, trend, "Koi strong Order Block detect nahi hua."
@@ -193,10 +197,10 @@ def generate_trade_plan(df, obs, fvgs, bos_list, htf_trend, symbol, capital, ris
 
     if latest_ob['Type'] == 'Bullish OB' and last_price > last_ema:
         entry = latest_ob['High']
-        sl = round(latest_ob['Low'] * 0.999, 2)
+        sl = round(latest_ob['Low'] * 0.999, decimals)
         risk_per_unit = entry - sl
-        t1 = round(entry + (risk_per_unit * rr1), 2)
-        t2 = round(entry + (risk_per_unit * rr2), 2)
+        t1 = round(entry + (risk_per_unit * rr1), decimals)
+        t2 = round(entry + (risk_per_unit * rr2), decimals)
         direction = "BUY / LONG 🟢"
         score += 35
         if fvgs and "Bullish" in fvgs[-1]['Type']:
@@ -211,10 +215,10 @@ def generate_trade_plan(df, obs, fvgs, bos_list, htf_trend, symbol, capital, ris
 
     elif latest_ob['Type'] == 'Bearish OB' and last_price < last_ema:
         entry = latest_ob['Low']
-        sl = round(latest_ob['High'] * 1.001, 2)
+        sl = round(latest_ob['High'] * 1.001, decimals)
         risk_per_unit = sl - entry
-        t1 = round(entry - (risk_per_unit * rr1), 2)
-        t2 = round(entry - (risk_per_unit * rr2), 2)
+        t1 = round(entry - (risk_per_unit * rr1), decimals)
+        t2 = round(entry - (risk_per_unit * rr2), decimals)
         direction = "SELL / SHORT 🔴"
         score += 35
         if fvgs and "Bearish" in fvgs[-1]['Type']:
@@ -230,17 +234,17 @@ def generate_trade_plan(df, obs, fvgs, bos_list, htf_trend, symbol, capital, ris
         return None, last_price, trend, f"Wait: Latest OB ({latest_ob['Type']}) aur 50 EMA Trend ({trend}) align nahi ho rahe."
 
     risk_amount = capital * (risk_pct / 100)
-    qty = int(risk_amount / risk_per_unit) if risk_per_unit > 0 else 0
+    qty = round(risk_amount / risk_per_unit, 2) if (risk_per_unit > 0 and last_price > 1000) else (int(risk_amount / risk_per_unit) if risk_per_unit > 0 else 0)
     grade = "A+ 🔥" if score >= 80 else ("B ✅" if score >= 60 else "C ⚠️")
 
     plan = {
         'direction': direction,
         'ob_type': latest_ob['Type'],
-        'entry': round(entry, 2),
+        'entry': round(entry, decimals),
         'sl': sl,
         't1': t1,
         't2': t2,
-        'risk_pts': round(risk_per_unit, 2),
+        'risk_pts': round(risk_per_unit, decimals),
         'risk_amt': round(risk_amount, 2),
         'qty': qty,
         'score': score,
@@ -300,8 +304,19 @@ def run_backtest(df, rr_target=2.0):
 
     return pd.DataFrame(trades)
 
-# --- SIDEBAR CONTROLS (EXACT FAMILIAR LAYOUT) ---
+# --- SIDEBAR CONTROLS ---
 st.sidebar.title("⚙️ Pro Setup Controls")
+
+# Market Region Switcher
+market_region = st.sidebar.radio(
+    "🌍 Market Select Karein",
+    ["🇮🇳 Indian Market (NSE/BSE)", "🇺🇸 USD / Global Market"],
+    index=0
+)
+
+is_usd = "USD" in market_region
+curr_sym = "$" if is_usd else "₹"
+active_watchlist = USD_WATCHLIST if is_usd else INDIA_WATCHLIST
 
 col_tf, col_pd = st.sidebar.columns(2)
 with col_tf:
@@ -312,7 +327,9 @@ with col_pd:
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("💰 Risk Management")
-capital = st.sidebar.number_input("Trading Capital (₹)", min_value=5000, value=100000, step=5000)
+default_cap = 10000 if is_usd else 100000
+cap_step = 500 if is_usd else 5000
+capital = st.sidebar.number_input(f"Trading Capital ({curr_sym})", min_value=100, value=default_cap, step=cap_step)
 risk_pct = st.sidebar.slider("Risk per Trade (%)", min_value=0.5, max_value=5.0, value=1.0, step=0.5)
 rr1 = st.sidebar.number_input("Target 1 (Risk:Reward)", min_value=1.0, value=2.0, step=0.5)
 rr2 = st.sidebar.number_input("Target 2 (Risk:Reward)", min_value=1.5, value=3.0, step=0.5)
@@ -324,17 +341,14 @@ tg_chat_id = st.sidebar.text_input("Chat ID", value=get_secret("TELEGRAM_CHAT_ID
 only_ob_fvg = st.sidebar.checkbox("Sirf High-Prob (OB + FVG) par alert bhejein", value=True)
 
 if st.sidebar.button("🔔 Test Telegram Alert", use_container_width=True):
-    ok, msg = send_telegram_alert(tg_token, tg_chat_id, "✅ *SMC Pro Trader Bot Connected!*\nUpgraded Pro Alerts ab ready hain.")
-    if ok:
-        st.sidebar.success("Test message bhej diya gaya!")
-    else:
-        st.sidebar.error(f"Failed: {msg}")
+    ok, msg = send_telegram_alert(tg_token, tg_chat_id, f"✅ *SMC Pro Trader Bot Connected!*\nActive Market: {market_region}")
+    st.sidebar.success("Test message bhej diya gaya!") if ok else st.sidebar.error(f"Failed: {msg}")
 
 if st.sidebar.button("🔄 Refresh Live Data", use_container_width=True):
     st.cache_data.clear()
 
 # --- MAIN NAVIGATION ---
-st.title("📈 SMC Pro Trader Terminal (NSE / BSE)")
+st.title(f"📈 SMC Pro Trader Terminal — {market_region}")
 main_tab1, main_tab2, main_tab3 = st.tabs(["📊 Single Chart Analyzer", "🔍 Multi-Stock SMC Scanner", "📈 Strategy Backtester"])
 
 # ==========================================
@@ -343,10 +357,23 @@ main_tab1, main_tab2, main_tab3 = st.tabs(["📊 Single Chart Analyzer", "🔍 M
 with main_tab1:
     c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
     with c1:
-        market_choice = st.selectbox(
-            "Market / Stock Select Karein",
-            ["Bank Nifty (^NSEBANK)", "Nifty 50 (^NSEI)", "Sensex (^BSESN)", "Custom NSE/BSE Stock"]
-        )
+        if is_usd:
+            market_options = [
+                "NASDAQ 100 (^NDX)", "S&P 500 (^GSPC)", "Dow Jones (^DJI)",
+                "Gold Futures (GC=F)", "Bitcoin (BTC-USD)", "Ethereum (ETH-USD)",
+                "EUR/USD (EURUSD=X)", "USD/INR (USDINR=X)", "NVIDIA (NVDA)",
+                "Custom USD Ticker"
+            ]
+            symbol_map = {
+                "NASDAQ 100 (^NDX)": "^NDX", "S&P 500 (^GSPC)": "^GSPC", "Dow Jones (^DJI)": "^DJI",
+                "Gold Futures (GC=F)": "GC=F", "Bitcoin (BTC-USD)": "BTC-USD", "Ethereum (ETH-USD)": "ETH-USD",
+                "EUR/USD (EURUSD=X)": "EURUSD=X", "USD/INR (USDINR=X)": "USDINR=X", "NVIDIA (NVDA)": "NVDA"
+            }
+        else:
+            market_options = ["Bank Nifty (^NSEBANK)", "Nifty 50 (^NSEI)", "Sensex (^BSESN)", "Custom NSE/BSE Stock"]
+            symbol_map = {"Bank Nifty (^NSEBANK)": "^NSEBANK", "Nifty 50 (^NSEI)": "^NSEI", "Sensex (^BSESN)": "^BSESN"}
+
+        market_choice = st.selectbox("Market / Asset Select Karein", market_options)
     with c2:
         show_ob = st.checkbox("Order Blocks (OB)", value=True)
     with c3:
@@ -356,14 +383,9 @@ with main_tab1:
     with c5:
         show_ema = st.checkbox("50 EMA Line", value=True)
 
-    symbol_map = {
-        "Bank Nifty (^NSEBANK)": "^NSEBANK",
-        "Nifty 50 (^NSEI)": "^NSEI",
-        "Sensex (^BSESN)": "^BSESN"
-    }
-
-    if market_choice == "Custom NSE/BSE Stock":
-        symbol = st.text_input("Stock Symbol dalein (e.g. RELIANCE.NS)", value="RELIANCE.NS").strip().upper()
+    if "Custom" in market_choice:
+        placeholder_sym = "TSLA" if is_usd else "RELIANCE.NS"
+        symbol = st.text_input(f"Symbol dalein (e.g. {placeholder_sym})", value=placeholder_sym).strip().upper()
     else:
         symbol = symbol_map[market_choice]
 
@@ -380,22 +402,21 @@ with main_tab1:
         pdh, pdl = get_pdh_pdl(df)
         plan, last_price, trend, wait_msg = generate_trade_plan(df, obs, fvgs, bos_list, htf_trend, symbol, capital, risk_pct, rr1, rr2)
 
-        # Top Metrics Row
         m1, m2, m3, m4, m5 = st.columns(5)
         prev_close = float(df['Close'].iloc[-2]) if len(df) > 1 else last_price
-        price_diff = round(last_price - prev_close, 2)
+        price_diff = round(last_price - prev_close, 4 if last_price < 10 else 2)
 
-        m1.metric("Current Price", f"₹{last_price:,.2f}", f"{price_diff:+.2f}")
+        m1.metric("Current Price", f"{curr_sym}{last_price:,.2f}" if last_price >= 10 else f"{curr_sym}{last_price:.4f}", f"{price_diff:+}")
         m2.metric("50 EMA Trend", trend, f"HTF ({htf_int}): {htf_trend}")
         m3.metric("Active Signal", plan['direction'] if plan else "WAIT ⏳")
         m4.metric("Pro Score", f"{plan['score']}% ({plan['grade']})" if plan else "—", f"RSI: {plan['rsi']}" if plan else None)
-        m5.metric("Recommended Qty", f"{plan['qty']} units" if plan else "—", f"Max Risk: ₹{plan['risk_amt']:,.0f}" if plan else None)
+        m5.metric("Recommended Qty", f"{plan['qty']} units" if plan else "—", f"Max Risk: {curr_sym}{plan['risk_amt']:,.0f}" if plan else None)
 
         if plan:
             fo_str = f" | 📌 **F&O:** `{plan['fo_pick']}`" if plan['fo_pick'] else ""
             col_b1, col_b2 = st.columns([4, 1])
             with col_b1:
-                st.success(f"**{plan['grade']} Setup ({plan['ob_type']}):** Entry `{plan['entry']}` | SL `{plan['sl']}` | **T1 (1:{rr1}):** `{plan['t1']}` | **T2 (1:{rr2}):** `{plan['t2']}`{fo_str}")
+                st.success(f"**{plan['grade']} Setup ({plan['ob_type']}):** Entry `{curr_sym}{plan['entry']}` | SL `{curr_sym}{plan['sl']}` | **T1 (1:{rr1}):** `{curr_sym}{plan['t1']}` | **T2 (1:{rr2}):** `{curr_sym}{plan['t2']}`{fo_str}")
             with col_b2:
                 if st.button("📲 Send to Telegram", use_container_width=True):
                     fo_tg = f"\n📌 *F&O Strike:* {plan['fo_pick']}" if plan['fo_pick'] else ""
@@ -404,19 +425,18 @@ with main_tab1:
                         f"━━━━━━━━━━━━━━━\n"
                         f"📊 *Signal:* {plan['direction']}\n"
                         f"⭐ *Score:* {plan['score']}% ({plan['grade']}) | HTF: {htf_trend}\n"
-                        f"💰 *LTP:* ₹{last_price:,.2f}{fo_tg}\n"
-                        f"🎯 *Entry:* ₹{plan['entry']}\n"
-                        f"🛑 *Stop Loss:* ₹{plan['sl']}\n"
-                        f"✅ *Target 1 (1:{rr1}):* ₹{plan['t1']} _(50% Book)_\n"
-                        f"🚀 *Target 2 (1:{rr2}):* ₹{plan['t2']} _(Full Exit)_\n"
-                        f"📦 *Qty:* {plan['qty']} _(Risk: ₹{plan['risk_amt']})_"
+                        f"💰 *LTP:* {curr_sym}{last_price:,.2f}{fo_tg}\n"
+                        f"🎯 *Entry:* {curr_sym}{plan['entry']}\n"
+                        f"🛑 *Stop Loss:* {curr_sym}{plan['sl']}\n"
+                        f"✅ *Target 1 (1:{rr1}):* {curr_sym}{plan['t1']} _(50% Book)_\n"
+                        f"🚀 *Target 2 (1:{rr2}):* {curr_sym}{plan['t2']} _(Full Exit)_\n"
+                        f"📦 *Qty:* {plan['qty']} _(Risk: {curr_sym}{plan['risk_amt']})_"
                     )
                     ok, msg = send_telegram_alert(tg_token, tg_chat_id, alert_text)
                     st.toast("Telegram alert bhej diya!" if ok else f"Error: {msg}")
         else:
             st.warning(f"⏳ {wait_msg}")
 
-        # Interactive Plotly Chart
         fig = go.Figure(data=[go.Candlestick(
             x=df['Time'], open=df['Open'], high=df['High'],
             low=df['Low'], close=df['Close'], name='Price'
@@ -456,7 +476,6 @@ with main_tab1:
         fig.update_layout(template="plotly_dark", xaxis_rangeslider_visible=False, height=620, margin=dict(l=20, r=20, t=30, b=20))
         st.plotly_chart(fig, use_container_width=True)
 
-        # Familiar Bottom Sub-Tabs
         sub1, sub2, sub3, sub4 = st.tabs(["📦 Order Blocks (OB)", "⚡ Fair Value Gaps (FVG)", "📐 Structure (BOS)", "📋 Profit Booking Rules"])
         with sub1:
             st.dataframe(pd.DataFrame(obs), use_container_width=True) if obs else st.info("Koi recent OB nahi mila.")
@@ -468,10 +487,10 @@ with main_tab1:
             if plan:
                 st.markdown(f"""
                 * **Direction:** {plan['direction']} | **Grade:** {plan['grade']} ({plan['score']}%) | **HTF ({htf_int}):** {htf_trend}
-                * **Entry:** `₹{plan['entry']}` | **Stop Loss:** `₹{plan['sl']}` *(Risk: ₹{plan['risk_pts']} pts)*
-                * **Position Size:** `{plan['qty']}` qty *(Max Risk: ₹{plan['risk_amt']} — {risk_pct}% of ₹{capital:,})*
-                * **Step 1 (T1 — `₹{plan['t1']}`):** **50% quantity** profit book karein aur SL shift karke **Entry (`₹{plan['entry']}`)** par le aayein.
-                * **Step 2 (T2 — `₹{plan['t2']}`):** Bachi hui **50% quantity** full profit book karein.
+                * **Entry:** `{curr_sym}{plan['entry']}` | **Stop Loss:** `{curr_sym}{plan['sl']}` *(Risk: {curr_sym}{plan['risk_pts']} pts)*
+                * **Position Size:** `{plan['qty']}` qty *(Max Risk: {curr_sym}{plan['risk_amt']} — {risk_pct}% of {curr_sym}{capital:,})*
+                * **Step 1 (T1 — `{curr_sym}{plan['t1']}`):** **50% quantity** profit book karein aur SL shift karke **Entry (`{curr_sym}{plan['entry']}`)** par le aayein.
+                * **Step 2 (T2 — `{curr_sym}{plan['t2']}`):** Bachi hui **50% quantity** full profit book karein.
                 """)
             else:
                 st.info("Valid setup banne par detailed profit booking plan yahan dikhega.")
@@ -480,19 +499,19 @@ with main_tab1:
 # TAB 2: MULTI-STOCK SMC SCANNER + AUTO ALERTS
 # ==========================================
 with main_tab2:
-    st.subheader(f"🔍 Live SMC Scanner ({interval} Timeframe)")
+    st.subheader(f"🔍 Live SMC Scanner — {market_region} ({interval})")
 
     col_w, col_f = st.columns([3, 1])
     with col_w:
-        selected_stocks = st.multiselect("Scan Watchlist:", options=DEFAULT_WATCHLIST, default=DEFAULT_WATCHLIST)
+        selected_stocks = st.multiselect("Scan Watchlist:", options=active_watchlist, default=active_watchlist)
     with col_f:
         signal_filter = st.selectbox("Signal Filter", ["All Active Setups", "A+ Setups Only (80%+)", "BUY / LONG Only", "SELL / SHORT Only", "Show All (Include WAIT)"])
 
     auto_send_tg = st.checkbox("📲 Scan complete hone par matching setups ka Telegram Alert auto-send karein", value=False)
 
-    if st.button("🚀 Run Multi-Stock Scan", type="primary", use_container_width=True):
+    if st.button("🚀 Run Multi-Asset Scan", type="primary", use_container_width=True):
         if not selected_stocks:
-            st.warning("Kam se kam 1 stock select karein.")
+            st.warning("Kam se kam 1 symbol select karein.")
         else:
             results = []
             alerts_sent = 0
@@ -513,7 +532,6 @@ with main_tab2:
                     has_fvg_conf = s_plan['has_fvg'] if s_plan else False
                     fvg_confluence = "YES 🔥 (OB + FVG)" if has_fvg_conf else "No"
 
-                    # Auto-Send Telegram Alert
                     if auto_send_tg and s_plan:
                         should_send = has_fvg_conf if only_ob_fvg else True
                         if should_send:
@@ -523,12 +541,12 @@ with main_tab2:
                                 f"━━━━━━━━━━━━━━━\n"
                                 f"📊 *Signal:* {s_plan['direction']}\n"
                                 f"⭐ *Score:* {s_plan['score']}% ({s_plan['grade']}) | {fvg_confluence}\n"
-                                f"💰 *LTP:* ₹{s_price:,.2f}{fo_tg}\n"
-                                f"🎯 *Entry:* ₹{s_plan['entry']}\n"
-                                f"🛑 *Stop Loss:* ₹{s_plan['sl']}\n"
-                                f"✅ *T1 (1:{rr1}):* ₹{s_plan['t1']} _(50% Book)_\n"
-                                f"🚀 *T2 (1:{rr2}):* ₹{s_plan['t2']} _(Full Exit)_\n"
-                                f"📦 *Qty:* {s_plan['qty']} _(Risk: ₹{s_plan['risk_amt']})_"
+                                f"💰 *LTP:* {curr_sym}{s_price:,.2f}{fo_tg}\n"
+                                f"🎯 *Entry:* {curr_sym}{s_plan['entry']}\n"
+                                f"🛑 *Stop Loss:* {curr_sym}{s_plan['sl']}\n"
+                                f"✅ *T1 (1:{rr1}):* {curr_sym}{s_plan['t1']} _(50% Book)_\n"
+                                f"🚀 *T2 (1:{rr2}):* {curr_sym}{s_plan['t2']} _(Full Exit)_\n"
+                                f"📦 *Qty:* {s_plan['qty']} _(Risk: {curr_sym}{s_plan['risk_amt']})_"
                             )
                             ok, _ = send_telegram_alert(tg_token, tg_chat_id, alert_msg)
                             if ok:
@@ -536,14 +554,14 @@ with main_tab2:
 
                     results.append({
                         "Symbol": sym,
-                        "Price (₹)": round(s_price, 2),
+                        f"Price ({curr_sym})": round(s_price, 4 if s_price < 10 else 2),
                         "Trend (50 EMA)": s_trend,
                         "HTF Trend": s_htf,
                         "Signal": s_plan['direction'] if s_plan else "WAIT ⏳",
                         "Score": f"{s_plan['score']}% ({s_plan['grade']})" if s_plan else "0%",
                         "ScoreNum": s_plan['score'] if s_plan else 0,
                         "Confluence": fvg_confluence,
-                        "F&O Pick": s_plan['fo_pick'] if (s_plan and s_plan['fo_pick']) else "Cash",
+                        "F&O Pick": s_plan['fo_pick'] if (s_plan and s_plan['fo_pick']) else ("USD/Spot" if is_usd else "Cash"),
                         "Entry": s_plan['entry'] if s_plan else None,
                         "Stop Loss": s_plan['sl'] if s_plan else None,
                         f"Target 1 (1:{rr1})": s_plan['t1'] if s_plan else None,
@@ -595,10 +613,10 @@ with main_tab2:
 # TAB 3: STRATEGY BACKTESTER
 # ==========================================
 with main_tab3:
-    st.subheader("📈 OB + 50 EMA Strategy Backtester")
+    st.subheader(f"📈 OB + 50 EMA Strategy Backtester ({market_region})")
     col_bt1, col_bt2 = st.columns(2)
     with col_bt1:
-        bt_sym = st.selectbox("Backtest Symbol Select Karein", DEFAULT_WATCHLIST, index=1)
+        bt_sym = st.selectbox("Backtest Symbol Select Karein", active_watchlist, index=0)
     with col_bt2:
         bt_rr = st.slider("Target Risk:Reward", 1.5, 4.0, 2.0, 0.5)
 
