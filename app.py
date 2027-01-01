@@ -1,1566 +1,931 @@
-#!/usr/bin/env python3
-"""
-Indian AI Trading Engine (NSE / Nifty 50 + F&O + Multi-Broker + Auto CSV)
-=========================================================================
-Unified Python trading engine combining:
-  1. Technical Analysis & Swing Rules (EMA 20/50, RSI 14, MACD 12/26/9, ATR 14,
-     VWAP, 20-day Volume Surge, Candlestick Confirmation, Trend Pullback Swing)
-  2. Chart Scanner & Entry Timer (Swing Pullback, Oversold Bounce, Intraday ORB)
-  3. F&O Option-Chain Analyzer (NIFTY, BANKNIFTY, FINNIFTY, SENSEX — PCR,
-     Max Call OI Resistance, Max Put OI Support, ATM Strike & Lot-Size Sizer)
-  4. Exit Planner & Position Sizer (INR Capital, 1% Risk Cap, 1:2 / 1:3 R:R)
-  5. Time Machine Simulator (10,000-run Monte Carlo win-rate & Expected Value)
-  6. Pre-Trade Risk Guard (Daily Loss Limit, Max Open Trades, Position Cap, IST Hours)
-  7. Automatic Broker Instrument-Master CSV/JSON Lookup & Daily Cache
-     (DhanHQ v2 CSV, Upstox v2 NSE.json.gz, Angel One OpenAPIScripMaster.json)
-  8. Multi-Broker Execution Layer (DhanHQ v2, Upstox v2, Angel One SmartAPI)
-     with double-lock Paper Trading default (LIVE_TRADING=false)
-  9. Price Alerts, Paper Trade Journal & Optional Telegram Notifications
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+from datetime import datetime
 
-Zero external dependencies (Python 3.8+ standard library only).
-Works directly on smartphone via Google Colab — no pip install required.
+# --- PAGE CONFIG ---
+st.set_page_config(
+    page_title="OrderBlock Pro Terminal",
+    page_icon="⚡",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
 
-DISCLAIMER:
-  This script is for educational, research, and paper-trading analysis only.
-  It is NOT financial or investment advice. Markets (especially F&O) involve
-  substantial risk of capital loss. Always verify lot sizes, broker tokens,
-  and live prices before risking real money.
-"""
+# --- CUSTOM DARK NEON CSS ---
+st.markdown("""
+<style>
+    .stApp {
+        background-color: #090c12;
+        color: #e6edf3;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #0d111a;
+        border-right: 1px solid #1f2937;
+    }
+    /* Custom Neon Cards */
+    .ob-card-bull {
+        background: linear-gradient(145deg, #0b1915 0%, #0d131a 100%);
+        border: 1px solid rgba(16, 185, 129, 0.45);
+        border-radius: 14px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        box-shadow: 0 0 18px rgba(16, 185, 129, 0.08);
+    }
+    .ob-card-bear {
+        background: linear-gradient(145deg, #1b0e14 0%, #0d131a 100%);
+        border: 1px solid rgba(239, 68, 68, 0.45);
+        border-radius: 14px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        box-shadow: 0 0 18px rgba(239, 68, 68, 0.08);
+    }
+    .ob-card-neutral {
+        background: #111622;
+        border: 1px solid #1f2937;
+        border-radius: 14px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+    }
+    .badge-bull {
+        background: rgba(16, 185, 129, 0.2);
+        color: #34d399;
+        border: 1px solid rgba(16, 185, 129, 0.5);
+        padding: 3px 10px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }
+    .badge-bear {
+        background: rgba(239, 68, 68, 0.2);
+        color: #f87171;
+        border: 1px solid rgba(239, 68, 68, 0.5);
+        padding: 3px 10px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }
+    .badge-tag {
+        background: #1e293b;
+        color: #94a3b8;
+        padding: 3px 8px;
+        border-radius: 5px;
+        font-size: 10px;
+        font-weight: 600;
+        margin-left: 6px;
+    }
+    .journal-stat-box {
+        background: #111622;
+        border: 1px solid #1e293b;
+        border-radius: 12px;
+        padding: 14px;
+        margin-bottom: 10px;
+    }
+    .journal-row {
+        background: #111622;
+        border: 1px solid #1e293b;
+        border-radius: 10px;
+        padding: 10px 14px;
+        margin-bottom: 8px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .muted { color: #8b949e; font-size: 12px; }
+    .green-txt { color: #34d399; font-weight: 700; }
+    .red-txt { color: #f87171; font-weight: 700; }
+</style>
+""", unsafe_allow_html=True)
 
-from __future__ import annotations
-
-import argparse
-import csv
-import datetime as dt
-import gzip
-import http.cookiejar
-import io
-import json
-import math
-import os
-import random
-import statistics
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Tuple
-
-# =============================================================================
-# 1. CONFIGURATION & CONSTANTS (INDIAN MARKET — NSE / IST / INR)
-# =============================================================================
-
-IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
-
-DEFAULT_CONFIG: Dict[str, float | int | bool] = {
-    "capital_inr": 20000.0,         # Total trading capital in ₹ (change as needed)
-    "risk_per_trade_pct": 1.0,      # Max risk per trade (% of capital)
-    "max_position_pct": 25.0,       # Max capital allocated to a single stock (%)
-    "cash_buffer_pct": 10.0,        # Minimum cash reserve kept uninvested (%)
-    "min_rr_ratio": 1.5,            # Minimum acceptable Risk:Reward ratio
-    "target1_rr": 2.0,              # Primary target multiple (1:2 R:R)
-    "target2_rr": 3.0,              # Extended target multiple (1:3 R:R)
-    "max_daily_loss_pct": 3.0,      # Daily loss circuit breaker (% of capital)
-    "max_open_positions": 4,        # Max simultaneous open positions
-    "atr_stop_multiplier": 1.5,     # ATR multiplier for volatility-based stop-loss
-    "monte_carlo_runs": 10000,      # Time Machine simulation runs
-    "paper_trading": True,          # SAFETY GUARD: Always paper-trade by default
-}
-
-# Configurable F&O Index Lot Sizes (auto-overridden by broker master when available)
-FNO_LOT_SIZES: Dict[str, int] = {
-    "NIFTY": 75,
-    "BANKNIFTY": 30,
-    "FINNIFTY": 65,
-    "SENSEX": 20,
-}
-
-# Official Public Broker Instrument Master URLs
-BROKER_MASTER_URLS: Dict[str, str] = {
-    "dhan": "https://images.dhan.co/api-data/api-scrip-master.csv",
-    "upstox": "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
-    "angel": "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
-}
-
-CACHE_DIR = ".instrument_cache"
-JOURNAL_PATH = "trade_journal.json"
-
-# Nifty 50 Watchlist (from your AI Swing Trader watchlist — verify periodically against NSE)
-NIFTY_50: List[Tuple[str, str]] = [
-    ("ADANIENT", "Adani Enterprises"), ("ADANIPORTS", "Adani Ports"),
-    ("APOLLOHOSP", "Apollo Hospitals"), ("ASIANPAINT", "Asian Paints"),
-    ("AXISBANK", "Axis Bank"), ("BAJAJ-AUTO", "Bajaj Auto"),
-    ("BAJFINANCE", "Bajaj Finance"), ("BAJAJFINSV", "Bajaj Finserv"),
-    ("BEL", "Bharat Electronics"), ("BHARTIARTL", "Bharti Airtel"),
-    ("CIPLA", "Cipla"), ("COALINDIA", "Coal India"),
-    ("DRREDDY", "Dr Reddy's"), ("EICHERMOT", "Eicher Motors"),
-    ("ETERNAL", "Eternal"), ("GRASIM", "Grasim Industries"),
-    ("HCLTECH", "HCL Technologies"), ("HDFCBANK", "HDFC Bank"),
-    ("HDFCLIFE", "HDFC Life"), ("HEROMOTOCO", "Hero MotoCorp"),
-    ("HINDALCO", "Hindalco"), ("HINDUNILVR", "Hindustan Unilever"),
-    ("ICICIBANK", "ICICI Bank"), ("INDUSINDBK", "IndusInd Bank"),
-    ("INFY", "Infosys"), ("ITC", "ITC"),
-    ("JIOFIN", "Jio Financial"), ("JSWSTEEL", "JSW Steel"),
-    ("KOTAKBANK", "Kotak Mahindra Bank"), ("LT", "Larsen & Toubro"),
-    ("M&M", "Mahindra & Mahindra"), ("MARUTI", "Maruti Suzuki"),
-    ("NESTLEIND", "Nestle India"), ("NTPC", "NTPC"),
-    ("ONGC", "ONGC"), ("POWERGRID", "Power Grid"),
-    ("RELIANCE", "Reliance Industries"), ("SBILIFE", "SBI Life"),
-    ("SBIN", "State Bank of India"), ("SHRIRAMFIN", "Shriram Finance"),
-    ("SUNPHARMA", "Sun Pharma"), ("TATACONSUM", "Tata Consumer"),
-    ("TMPV", "Tata Motors Passenger Vehicles"), ("TATASTEEL", "Tata Steel"),
-    ("TCS", "TCS"), ("TECHM", "Tech Mahindra"),
-    ("TITAN", "Titan"), ("TRENT", "Trent"),
-    ("ULTRACEMCO", "UltraTech Cement"), ("WIPRO", "Wipro"),
+INDIAN_WATCHLIST = [
+    "^NSEI", "^NSEBANK", "^BSESN",
+    "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS",
+    "INFY.NS", "TCS.NS", "BHARTIARTL.NS", "ITC.NS",
+    "LT.NS", "AXISBANK.NS", "KOTAKBANK.NS", "TATAMOTORS.NS",
+    "M&M.NS", "SUNPHARMA.NS", "BAJFINANCE.NS"
 ]
 
-
-# =============================================================================
-# 2. DATA MODELS
-# =============================================================================
-
-@dataclass
-class Candle:
-    timestamp: int
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
-
-    @property
-    def dt_ist(self) -> dt.datetime:
-        return dt.datetime.fromtimestamp(self.timestamp, tz=IST)
-
-
-@dataclass
-class SignalSetup:
-    symbol: str
-    company: str
-    mode: str                   # "SWING" or "INTRADAY"
-    setup_name: str             # "TREND_PULLBACK_SWING", "OVERSOLD_BOUNCE", "ORB_VWAP_BREAKOUT"
-    score: int                  # 0 to 100
-    entry: float
-    stop_loss: float
-    target_1: float
-    target_2: float
-    rr_ratio: float
-    ema20: float
-    ema50: float
-    rsi14: float
-    macd_hist: float
-    atr14: float
-    rvol: float
-    candle_pattern: str
-    reasons: List[str] = field(default_factory=list)
-
-
-@dataclass
-class SimulationResult:
-    runs: int
-    win_prob_pct: float
-    loss_prob_pct: float
-    timeout_prob_pct: float
-    expected_r: float
-    expected_pnl_inr: float
-    median_bars_to_resolve: float
-    verdict: str
-
-
-@dataclass
-class PositionPlan:
-    symbol: str
-    qty: int
-    entry: float
-    stop_loss: float
-    target_1: float
-    target_2: float
-    capital_required_inr: float
-    max_risk_inr: float
-    potential_reward_t1_inr: float
-    rr_ratio: float
-    risk_approved: bool
-    risk_notes: List[str] = field(default_factory=list)
-
-
-@dataclass
-class OptionChainSummary:
-    index: str
-    spot_price: float
-    expiry: str
-    atm_strike: int
-    total_call_oi: int
-    total_put_oi: int
-    pcr: float
-    market_bias: str
-    max_call_oi_strike: int
-    max_call_oi: int
-    max_put_oi_strike: int
-    max_put_oi: int
-    atm_ce_ltp: float
-    atm_pe_ltp: float
-    atm_ce_iv: float
-    atm_pe_iv: float
-    lot_size: int
-    suggested_option: str
-    suggested_ltp: float
-    suggested_lots: int
-    estimated_premium_inr: float
-    stop_loss_premium: float
-    target_premium: float
-    notes: List[str] = field(default_factory=list)
-
-
-@dataclass
-class ResolvedInstrument:
-    broker: str
-    symbol: str
-    token: str
-    exchange_segment: str
-    lot_size: int = 1
-    source: str = "live_master"
-
-
-# =============================================================================
-# 3. AUTOMATIC BROKER INSTRUMENT-MASTER CSV/JSON RESOLVER (DAILY CACHED)
-# =============================================================================
-
-class InstrumentMasterResolver:
-    """
-    Downloads and caches today's official broker Instrument Master CSV/JSON once
-    per IST day and maps NSE equity symbols & F&O contracts to exact broker tokens:
-      - Dhan      -> securityId        (from api-scrip-master.csv)
-      - Upstox    -> instrument_key    (from NSE.json.gz)
-      - Angel One -> symboltoken       (from OpenAPIScripMaster.json)
-    """
-
-    DEMO_TOKENS: Dict[str, Dict[str, str]] = {
-        "dhan": {"ADANIENT": "25", "APOLLOHOSP": "157", "RELIANCE": "2885", "TCS": "11536", "HDFCBANK": "1333", "INFY": "1594"},
-        "upstox": {
-            "ADANIENT": "NSE_EQ|INE423A01024",
-            "APOLLOHOSP": "NSE_EQ|INE437A01024",
-            "RELIANCE": "NSE_EQ|INE002A01018",
-            "TCS": "NSE_EQ|INE467B01029",
-            "HDFCBANK": "NSE_EQ|INE040A01034",
-            "INFY": "NSE_EQ|INE009A01021",
-        },
-        "angel": {"ADANIENT": "25", "APOLLOHOSP": "157", "RELIANCE": "2885", "TCS": "11536", "HDFCBANK": "1333", "INFY": "1594"},
-    }
-
-    def __init__(self, broker: str, demo: bool = False, refresh: bool = False):
-        self.broker = broker.strip().lower()
-        self.demo = demo
-        self.refresh = refresh
-        self._equity_map: Dict[str, ResolvedInstrument] = {}
-        self._loaded = False
-
-    def _cache_path(self) -> str:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        today = now_ist().strftime("%Y-%m-%d")
-        ext = "csv" if self.broker == "dhan" else "json"
-        return os.path.join(CACHE_DIR, f"{self.broker}_master_{today}.{ext}")
-
-    def _download_or_read_cache(self) -> str:
-        path = self._cache_path()
-        if os.path.exists(path) and not self.refresh and os.path.getsize(path) > 100:
-            return path
-
-        url = BROKER_MASTER_URLS[self.broker]
-        print(f"  [Auto-CSV] Downloading {self.broker.upper()} instrument master...")
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"},
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
-
-        if url.endswith(".gz") or resp.info().get("Content-Encoding") == "gzip":
-            raw = gzip.decompress(raw)
-
-        with open(path, "wb") as f:
-            f.write(raw)
-        print(f"  [Auto-CSV] Cached locally -> {path}")
-        return path
-
-    def load(self) -> None:
-        if self._loaded or self.broker == "paper":
-            self._loaded = True
-            return
-
-        if self.demo:
-            demo_map = self.DEMO_TOKENS.get(self.broker, {})
-            for sym, tok in demo_map.items():
-                self._equity_map[sym] = ResolvedInstrument(
-                    broker=self.broker.upper(),
-                    symbol=sym,
-                    token=tok,
-                    exchange_segment="NSE_EQ",
-                    lot_size=1,
-                    source="demo_cache",
-                )
-            self._loaded = True
-            return
-
-        try:
-            path = self._download_or_read_cache()
-            if self.broker == "dhan":
-                self._parse_dhan_csv(path)
-            elif self.broker == "upstox":
-                self._parse_upstox_json(path)
-            elif self.broker == "angel":
-                self._parse_angel_json(path)
-        except Exception as exc:
-            print(f"  [Auto-CSV Warning] Could not load {self.broker.upper()} master: {exc}")
-        finally:
-            self._loaded = True
-
-    def _parse_dhan_csv(self, path: str) -> None:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                exch = (row.get("SEM_EXM_EXCH_ID") or "").strip().upper()
-                inst = (row.get("SEM_INSTRUMENT_NAME") or "").strip().upper()
-                seg = (row.get("SEM_SEGMENT") or "").strip().upper()
-                sym = (row.get("SEM_TRADING_SYMBOL") or "").strip().upper()
-                sec_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
-                if exch == "NSE" and (inst == "EQUITY" or seg == "E") and sym and sec_id:
-                    clean_sym = sym.replace("-EQ", "")
-                    self._equity_map[clean_sym] = ResolvedInstrument(
-                        broker="DHAN",
-                        symbol=clean_sym,
-                        token=sec_id,
-                        exchange_segment="NSE_EQ",
-                        lot_size=int(float(row.get("SEM_LOT_UNITS") or 1)),
-                        source="dhan_csv",
-                    )
-
-    def _parse_upstox_json(self, path: str) -> None:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            items = json.load(f)
-        for row in items:
-            if (row.get("segment") or "").upper() == "NSE_EQ" and (row.get("instrument_type") or "").upper() == "EQ":
-                sym = (row.get("trading_symbol") or "").strip().upper()
-                key = (row.get("instrument_key") or "").strip()
-                if sym and key:
-                    self._equity_map[sym] = ResolvedInstrument(
-                        broker="UPSTOX",
-                        symbol=sym,
-                        token=key,
-                        exchange_segment="NSE_EQ",
-                        lot_size=int(row.get("lot_size") or 1),
-                        source="upstox_json",
-                    )
-
-    def _parse_angel_json(self, path: str) -> None:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            items = json.load(f)
-        for row in items:
-            if (row.get("exch_seg") or "").upper() == "NSE":
-                sym_raw = (row.get("symbol") or "").strip().upper()
-                if sym_raw.endswith("-EQ"):
-                    clean_sym = sym_raw[:-3]
-                    tok = str(row.get("token") or "").strip()
-                    if clean_sym and tok:
-                        self._equity_map[clean_sym] = ResolvedInstrument(
-                            broker="ANGEL",
-                            symbol=clean_sym,
-                            token=tok,
-                            exchange_segment="NSE",
-                            lot_size=int(row.get("lotsize") or 1),
-                            source="angel_json",
-                        )
-
-    def resolve_equity(self, symbol: str) -> Optional[ResolvedInstrument]:
-        if not self._loaded:
-            self.load()
-        return self._equity_map.get(symbol.strip().upper().replace(".NS", ""))
-
-
-# =============================================================================
-# 4. IST MARKET HOURS & YAHOO FINANCE DATA FETCHER (ZERO DEPENDENCIES)
-# =============================================================================
-
-def now_ist() -> dt.datetime:
-    return dt.datetime.now(tz=IST)
-
-
-def is_nse_market_open(check_dt: Optional[dt.datetime] = None) -> Tuple[bool, str]:
-    t = check_dt or now_ist()
-    if t.weekday() >= 5:
-        return False, f"Weekend ({t.strftime('%A')}) — NSE Closed"
-    hm = t.hour * 60 + t.minute
-    if 9 * 60 + 15 <= hm <= 15 * 60 + 30:
-        return True, f"NSE Live Session ({t.strftime('%H:%M IST')})"
-    if hm < 9 * 60 + 15:
-        return False, f"Pre-Market ({t.strftime('%H:%M IST')}) — Opens at 09:15 IST"
-    return False, f"Post-Market ({t.strftime('%H:%M IST')}) — Closed at 15:30 IST"
-
-
-def to_nse_yahoo_symbol(symbol: str) -> str:
-    s = symbol.strip().upper()
-    if s.startswith("^") or s.endswith(".NS") or s.endswith(".BO"):
-        return s
-    return f"{s}.NS"
-
-
-def fetch_yahoo_candles(
-    symbol: str,
-    interval: str = "1d",
-    range_str: str = "6mo",
-    timeout: int = 12,
-) -> List[Candle]:
-    yf_sym = urllib.parse.quote(to_nse_yahoo_symbol(symbol))
-    url = (
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}"
-        f"?interval={interval}&range={range_str}&includePrePost=false"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    results = (data.get("chart") or {}).get("result") or []
-    if not results:
-        raise ValueError(f"No chart data returned for {symbol}")
-
-    r0 = results[0]
-    timestamps = r0.get("timestamp") or []
-    quote = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
-    opens = quote.get("open") or []
-    highs = quote.get("high") or []
-    lows = quote.get("low") or []
-    closes = quote.get("close") or []
-    vols = quote.get("volume") or []
-
-    candles: List[Candle] = []
-    for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, vols):
-        if None in (o, h, l, c) or o <= 0 or c <= 0:
-            continue
-        candles.append(
-            Candle(
-                timestamp=int(ts),
-                open=float(o),
-                high=float(h),
-                low=float(l),
-                close=float(c),
-                volume=float(v or 0.0),
-            )
-        )
-    return candles
-
-
-def generate_synthetic_candles(
-    base_price: float = 1450.0,
-    count: int = 120,
-    interval_sec: int = 86400,
-    seed: int = 42,
-    pullback_ending: bool = True,
-) -> List[Candle]:
-    rng = random.Random(seed)
-    start_ts = int(time.time()) - count * interval_sec
-    price = base_price
-    candles: List[Candle] = []
-
-    for i in range(count):
-        if pullback_ending and i < count - 6:
-            drift = 0.0028
-        elif pullback_ending and count - 6 <= i < count - 1:
-            drift = -0.0045
-        elif pullback_ending and i == count - 1:
-            drift = 0.0140
-        else:
-            drift = 0.0008
-
-        ret = drift + rng.gauss(0, 0.011)
-        o = price
-        c = max(10.0, o * (1.0 + ret))
-        spread = abs(c - o) + o * rng.uniform(0.003, 0.012)
-        h = max(o, c) + spread * rng.uniform(0.15, 0.45)
-        l = min(o, c) - spread * rng.uniform(0.15, 0.45)
-        vol = rng.uniform(1_200_000, 2_200_000)
-        if pullback_ending and i == count - 1:
-            vol *= 1.85
-        candles.append(
-            Candle(
-                timestamp=start_ts + i * interval_sec,
-                open=round(o, 2),
-                high=round(h, 2),
-                low=round(l, 2),
-                close=round(c, 2),
-                volume=round(vol, 0),
-            )
-        )
-        price = c
-    return candles
-
-
-# =============================================================================
-# 5. TECHNICAL INDICATORS ENGINE (EMA, RSI, MACD, ATR, VWAP, CANDLESTICKS)
-# =============================================================================
-
-def calc_ema(values: List[float], period: int) -> List[float]:
-    if not values:
-        return []
-    k = 2.0 / (period + 1.0)
-    ema = [values[0]]
-    for v in values[1:]:
-        ema.append(v * k + ema[-1] * (1.0 - k))
-    return ema
-
-
-def calc_rsi(closes: List[float], period: int = 14) -> List[float]:
-    if len(closes) < period + 1:
-        return [50.0] * len(closes)
-    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-    gains = [max(d, 0.0) for d in deltas]
-    losses = [max(-d, 0.0) for d in deltas]
-
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    rsi = [50.0] * period
-
-    def _to_rsi(g: float, l: float) -> float:
-        if l == 0:
-            return 100.0 if g > 0 else 50.0
-        rs = g / l
-        return 100.0 - (100.0 / (1.0 + rs))
-
-    rsi.append(_to_rsi(avg_gain, avg_loss))
-    for i in range(period, len(deltas)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-        rsi.append(_to_rsi(avg_gain, avg_loss))
-    return rsi
-
-
-def calc_macd(
-    closes: List[float], fast: int = 12, slow: int = 26, signal: int = 9
-) -> Tuple[List[float], List[float], List[float]]:
-    ema_fast = calc_ema(closes, fast)
-    ema_slow = calc_ema(closes, slow)
-    macd_line = [f - s for f, s in zip(ema_fast, ema_slow)]
-    signal_line = calc_ema(macd_line, signal)
-    hist = [m - s for m, s in zip(macd_line, signal_line)]
-    return macd_line, signal_line, hist
-
-
-def calc_atr(candles: List[Candle], period: int = 14) -> List[float]:
-    if not candles:
-        return []
-    trs = [candles[0].high - candles[0].low]
-    for i in range(1, len(candles)):
-        prev_c = candles[i - 1].close
-        c = candles[i]
-        tr = max(c.high - c.low, abs(c.high - prev_c), abs(c.low - prev_c))
-        trs.append(tr)
-    if len(trs) < period:
-        return trs
-    atr = [sum(trs[:period]) / period] * period
-    for tr in trs[period:]:
-        atr.append((atr[-1] * (period - 1) + tr) / period)
-    return atr
-
-
-def calc_vwap(candles: List[Candle]) -> List[float]:
-    cum_pv = 0.0
-    cum_v = 0.0
-    out: List[float] = []
-    for c in candles:
-        typical = (c.high + c.low + c.close) / 3.0
-        v = max(c.volume, 1.0)
-        cum_pv += typical * v
-        cum_v += v
-        out.append(cum_pv / cum_v)
-    return out
-
-
-def detect_bullish_candle(candles: List[Candle]) -> str:
-    if len(candles) < 2:
-        return "None"
-    prev, curr = candles[-2], candles[-1]
-    body = curr.close - curr.open
-    full_range = max(curr.high - curr.low, 1e-6)
-    lower_wick = min(curr.open, curr.close) - curr.low
-    upper_wick = curr.high - max(curr.open, curr.close)
-
-    if (
-        prev.close < prev.open
-        and curr.close > curr.open
-        and curr.open <= prev.close
-        and curr.close >= prev.open
-    ):
-        return "Bullish Engulfing"
-    if lower_wick >= 2.0 * abs(body) and upper_wick <= 0.35 * full_range and curr.close >= curr.open:
-        return "Bullish Hammer"
-    if body > 0 and (body / full_range) >= 0.65:
-        return "Strong Bullish Candle"
-    return "Neutral"
-
-
-# =============================================================================
-# 6. STRATEGY SCANNERS (SWING PULLBACK + INTRADAY ORB/VWAP)
-# =============================================================================
-
-def analyze_swing_setup(
-    symbol: str, company: str, candles: List[Candle], cfg: Dict
-) -> Optional[SignalSetup]:
-    if len(candles) < 55:
-        return None
-
-    closes = [c.close for c in candles]
-    vols = [c.volume for c in candles]
-
-    ema20 = calc_ema(closes, 20)
-    ema50 = calc_ema(closes, 50)
-    rsi = calc_rsi(closes, 14)
-    _, _, macd_hist = calc_macd(closes, 12, 26, 9)
-    atr = calc_atr(candles, 14)
-
-    curr = candles[-1]
-    e20, e50 = ema20[-1], ema50[-1]
-    r_now, r_prev = rsi[-1], rsi[-2]
-    mh_now, mh_prev = macd_hist[-1], macd_hist[-2]
-    atr_now = max(atr[-1], curr.close * 0.008)
-
-    avg_vol20 = sum(vols[-21:-1]) / 20.0 if len(vols) >= 21 else max(sum(vols) / len(vols), 1.0)
-    rvol = curr.volume / avg_vol20 if avg_vol20 > 0 else 1.0
-    pattern = detect_bullish_candle(candles)
-
-    dist_ema20_pct = ((curr.close - e20) / e20) * 100.0
-    recent_swing_low = min(c.low for c in candles[-7:])
-
-    score = 0
-    reasons: List[str] = []
-    setup_name = ""
-
-    if e20 > e50 and curr.close > e50:
-        score += 25
-        reasons.append(f"Uptrend intact (EMA20 ₹{e20:.1f} > EMA50 ₹{e50:.1f})")
-        if -2.5 <= dist_ema20_pct <= 3.5:
-            score += 25
-            reasons.append(f"Pullback near EMA20 ({dist_ema20_pct:+.1f}%)")
-            setup_name = "TREND_PULLBACK_SWING"
-        elif 3.5 < dist_ema20_pct <= 6.0:
-            score += 10
-            reasons.append(f"Momentum continuation (+{dist_ema20_pct:.1f}% above EMA20)")
-            setup_name = "TREND_CONTINUATION"
-
-        if 40.0 <= r_now <= 68.0 and r_now >= r_prev:
-            score += 15
-            reasons.append(f"RSI(14) healthy & rising ({r_prev:.1f} -> {r_now:.1f})")
-        if mh_now > mh_prev:
-            score += 15
-            reasons.append("MACD momentum turning bullish")
-        if rvol >= 1.2:
-            score += 10
-            reasons.append(f"Volume confirmation ({rvol:.2f}x 20D avg)")
-        if pattern != "Neutral":
-            score += 10
-            reasons.append(f"Price action: {pattern}")
-
-    elif r_now <= 38.0 and r_now > r_prev and curr.close > curr.open:
-        setup_name = "OVERSOLD_BOUNCE"
-        score = 55
-        reasons.append(f"Oversold RSI bounce ({r_prev:.1f} -> {r_now:.1f})")
-        if rvol >= 1.25:
-            score += 15
-            reasons.append(f"Strong reversal volume ({rvol:.2f}x avg)")
-        if pattern != "Neutral":
-            score += 15
-            reasons.append(f"Price action: {pattern}")
-
-    if not setup_name or score < 60:
-        return None
-
-    entry = round(curr.close, 2)
-    atr_stop = entry - (cfg["atr_stop_multiplier"] * atr_now)
-    raw_stop = min(atr_stop, recent_swing_low * 0.995)
-    if (entry - raw_stop) / entry > 0.08:
-        raw_stop = entry - (cfg["atr_stop_multiplier"] * atr_now)
-    stop_loss = round(max(0.05, raw_stop), 2)
-    risk_per_share = max(entry - stop_loss, 0.05)
-
-    target_1 = round(entry + risk_per_share * cfg["target1_rr"], 2)
-    target_2 = round(entry + risk_per_share * cfg["target2_rr"], 2)
-    rr_ratio = round((target_1 - entry) / risk_per_share, 2)
-
-    return SignalSetup(
-        symbol=symbol,
-        company=company,
-        mode="SWING",
-        setup_name=setup_name,
-        score=min(score, 100),
-        entry=entry,
-        stop_loss=stop_loss,
-        target_1=target_1,
-        target_2=target_2,
-        rr_ratio=rr_ratio,
-        ema20=round(e20, 2),
-        ema50=round(e50, 2),
-        rsi14=round(r_now, 1),
-        macd_hist=round(mh_now, 3),
-        atr14=round(atr_now, 2),
-        rvol=round(rvol, 2),
-        candle_pattern=pattern,
-        reasons=reasons,
-    )
-
-
-def analyze_intraday_orb(
-    symbol: str, company: str, candles: List[Candle], cfg: Dict
-) -> Optional[SignalSetup]:
-    if len(candles) < 20:
-        return None
-
-    latest_date = candles[-1].dt_ist.date()
-    day_bars = [c for c in candles if c.dt_ist.date() == latest_date]
-    if len(day_bars) < 4:
-        day_bars = candles[-20:]
-
-    or_bars = day_bars[:3]
-    or_high = max(c.high for c in or_bars)
-    or_low = min(c.low for c in or_bars)
-
-    closes = [c.close for c in candles]
-    ema20 = calc_ema(closes, 20)
-    ema50 = calc_ema(closes, 50)
-    rsi = calc_rsi(closes, 14)
-    _, _, macd_hist = calc_macd(closes, 12, 26, 9)
-    atr = calc_atr(candles, 14)
-    vwap = calc_vwap(day_bars)
-
-    curr = day_bars[-1]
-    curr_vwap = vwap[-1]
-    avg_vol = sum(c.volume for c in day_bars[:-1]) / max(len(day_bars) - 1, 1)
-    rvol = curr.volume / avg_vol if avg_vol > 0 else 1.0
-    pattern = detect_bullish_candle(day_bars)
-
-    score = 0
-    reasons: List[str] = []
-
-    if curr.close > or_high:
-        score += 35
-        reasons.append(f"Broke 15m Opening Range High (₹{or_high:.2f})")
-    if curr.close > curr_vwap:
-        score += 25
-        reasons.append(f"Trading above VWAP (₹{curr_vwap:.2f})")
-    if 52.0 <= rsi[-1] <= 75.0:
-        score += 15
-        reasons.append(f"Intraday momentum RSI {rsi[-1]:.1f}")
-    if rvol >= 1.3:
-        score += 15
-        reasons.append(f"Volume surge ({rvol:.2f}x intraday avg)")
-    if pattern != "Neutral":
-        score += 10
-        reasons.append(f"Candle: {pattern}")
-
-    if score < 60:
-        return None
-
-    entry = round(curr.close, 2)
-    stop_loss = round(max(or_low, curr_vwap - atr[-1]), 2)
-    if stop_loss >= entry:
-        stop_loss = round(entry - max(atr[-1], entry * 0.005), 2)
-    risk = max(entry - stop_loss, 0.05)
-    target_1 = round(entry + risk * cfg["target1_rr"], 2)
-    target_2 = round(entry + risk * cfg["target2_rr"], 2)
-    rr_ratio = round((target_1 - entry) / risk, 2)
-
-    return SignalSetup(
-        symbol=symbol,
-        company=company,
-        mode="INTRADAY",
-        setup_name="ORB_VWAP_BREAKOUT",
-        score=min(score, 100),
-        entry=entry,
-        stop_loss=stop_loss,
-        target_1=target_1,
-        target_2=target_2,
-        rr_ratio=rr_ratio,
-        ema20=round(ema20[-1], 2),
-        ema50=round(ema50[-1], 2),
-        rsi14=round(rsi[-1], 1),
-        macd_hist=round(macd_hist[-1], 3),
-        atr14=round(atr[-1], 2),
-        rvol=round(rvol, 2),
-        candle_pattern=pattern,
-        reasons=reasons,
-    )
-
-
-# =============================================================================
-# 7. F&O OPTION-CHAIN ANALYZER (PCR, MAX CALL/PUT OI, LOT-SIZE SIZER)
-# =============================================================================
-
-def fetch_nse_option_chain(index: str = "NIFTY", timeout: int = 12) -> Dict:
-    idx = index.strip().upper()
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip",
-        "Referer": "https://www.nseindia.com/option-chain",
-    }
-
-    def _get(url: str) -> bytes:
-        req = urllib.request.Request(url, headers=headers)
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if resp.info().get("Content-Encoding") == "gzip":
-                raw = gzip.decompress(raw)
-            return raw
-
-    _get("https://www.nseindia.com/option-chain")
-    time.sleep(0.4)
-    raw_json = _get(f"https://www.nseindia.com/api/option-chain-indices?symbol={urllib.parse.quote(idx)}")
-    return json.loads(raw_json.decode("utf-8"))
-
-
-def generate_demo_option_chain(index: str = "NIFTY") -> Dict:
-    idx = index.strip().upper()
-    spot_map = {"NIFTY": 24420.0, "BANKNIFTY": 52180.0, "FINNIFTY": 24110.0, "SENSEX": 80250.0}
-    step_map = {"NIFTY": 50, "BANKNIFTY": 100, "FINNIFTY": 50, "SENSEX": 100}
-    spot = spot_map.get(idx, 24420.0)
-    step = step_map.get(idx, 50)
-    atm = int(round(spot / step) * step)
-    expiry = (now_ist() + dt.timedelta(days=4)).strftime("%d-%b-%Y")
-
-    rows = []
-    rng = random.Random(77)
-    for k in range(-8, 9):
-        strike = atm + k * step
-        dist = abs(strike - spot)
-        ce_oi = int((180000 - dist * 120) * rng.uniform(0.8, 1.35))
-        pe_oi = int((215000 - dist * 110) * rng.uniform(0.8, 1.35))
-        if k == 4:
-            ce_oi = 420000
-        if k == -4:
-            pe_oi = 490000
-        ce_ltp = max(4.0, round(max(spot - strike, 0.0) + max(145.0 - dist * 0.25, 8.0), 2))
-        pe_ltp = max(4.0, round(max(strike - spot, 0.0) + max(140.0 - dist * 0.25, 8.0), 2))
-        rows.append(
-            {
-                "strikePrice": strike,
-                "expiryDate": expiry,
-                "CE": {"openInterest": max(5000, ce_oi), "lastPrice": ce_ltp, "impliedVolatility": round(13.5 + abs(k) * 0.35, 2)},
-                "PE": {"openInterest": max(5000, pe_oi), "lastPrice": pe_ltp, "impliedVolatility": round(14.1 + abs(k) * 0.4, 2)},
-            }
-        )
-    return {"records": {"underlyingValue": spot, "expiryDates": [expiry], "data": rows}}
-
-
-def analyze_fno_option_chain(
-    index: str, cfg: Dict, demo: bool = False
-) -> OptionChainSummary:
-    idx = index.strip().upper()
-    payload = generate_demo_option_chain(idx) if demo else fetch_nse_option_chain(idx)
-
-    records = payload.get("records") or {}
-    spot = float(records.get("underlyingValue") or 0.0)
-    expiries = records.get("expiryDates") or []
-    nearest_expiry = expiries[0] if expiries else "N/A"
-    raw_data = records.get("data") or []
-
-    chain = [row for row in raw_data if row.get("expiryDate") == nearest_expiry] or raw_data
-    if not chain:
-        raise ValueError(f"Empty option chain for {idx}")
-
-    total_ce_oi = total_pe_oi = 0
-    max_ce_oi, max_ce_strike = -1, 0
-    max_pe_oi, max_pe_strike = -1, 0
-
-    atm_row = min(chain, key=lambda r: abs(float(r.get("strikePrice", 0)) - spot))
-    atm_strike = int(atm_row.get("strikePrice", 0))
-
-    for row in chain:
-        strike = int(row.get("strikePrice", 0))
-        ce = row.get("CE") or {}
-        pe = row.get("PE") or {}
-        ce_oi = int(ce.get("openInterest") or 0)
-        pe_oi = int(pe.get("openInterest") or 0)
-        total_ce_oi += ce_oi
-        total_pe_oi += pe_oi
-        if ce_oi > max_ce_oi:
-            max_ce_oi, max_ce_strike = ce_oi, strike
-        if pe_oi > max_pe_oi:
-            max_pe_oi, max_pe_strike = pe_oi, strike
-
-    pcr = round(total_pe_oi / max(total_ce_oi, 1), 2)
-    if pcr >= 1.50:
-        bias = "BULLISH (OVERBOUGHT — WATCH FOR REVERSAL)"
-    elif pcr >= 1.15:
-        bias = "BULLISH (PUT WRITERS SUPPORTING)"
-    elif pcr <= 0.70:
-        bias = "BEARISH (OVERSOLD — WATCH FOR BOUNCE)"
-    elif pcr <= 0.85:
-        bias = "BEARISH (CALL WRITERS DOMINATING)"
-    else:
-        bias = "NEUTRAL / RANGE-BOUND"
-
-    atm_ce = atm_row.get("CE") or {}
-    atm_pe = atm_row.get("PE") or {}
-    ce_ltp = float(atm_ce.get("lastPrice") or 0.0)
-    pe_ltp = float(atm_pe.get("lastPrice") or 0.0)
-    ce_iv = float(atm_ce.get("impliedVolatility") or 0.0)
-    pe_iv = float(atm_pe.get("impliedVolatility") or 0.0)
-
-    lot_size = FNO_LOT_SIZES.get(idx, 50)
-    opt_type = "CE" if pcr >= 1.0 else "PE"
-    opt_ltp = ce_ltp if opt_type == "CE" else pe_ltp
-    suggested_opt = f"{idx} {nearest_expiry} {atm_strike} {opt_type}"
-
-    sl_prem = round(opt_ltp * 0.75, 2)
-    tgt_prem = round(opt_ltp * 1.50, 2)
-    cost_per_lot = opt_ltp * lot_size
-    risk_per_lot = (opt_ltp - sl_prem) * lot_size
-
-    capital = float(cfg["capital_inr"])
-    max_risk_inr = capital * (float(cfg["risk_per_trade_pct"]) / 100.0)
-    investable = capital * (1.0 - float(cfg["cash_buffer_pct"]) / 100.0)
-
-    lots_by_cap = int(math.floor(investable / max(cost_per_lot, 1.0)))
-    lots_by_risk = int(math.floor(max_risk_inr / max(risk_per_lot, 1.0)))
-    suggested_lots = max(0, min(lots_by_cap, lots_by_risk))
-
-    notes: List[str] = []
-    if lots_by_cap == 0:
-        notes.append(f"1 Lot cost (₹{cost_per_lot:,.0f}) exceeds investable capital (₹{investable:,.0f}).")
-    elif lots_by_risk == 0:
-        notes.append(
-            f"1 Lot risk at 25% SL (₹{risk_per_lot:,.0f}) exceeds {cfg['risk_per_trade_pct']}% risk budget "
-            f"(₹{max_risk_inr:,.0f}) — reduce risk or paper-trade only."
-        )
-    else:
-        notes.append(f"Safe lot sizing PASSED: {suggested_lots} lot(s) ({suggested_lots * lot_size} qty).")
-    notes.append(f"Key Support (Max Put OI): {max_pe_strike} | Key Resistance (Max Call OI): {max_ce_strike}")
-
-    return OptionChainSummary(
-        index=idx,
-        spot_price=round(spot, 2),
-        expiry=nearest_expiry,
-        atm_strike=atm_strike,
-        total_call_oi=total_ce_oi,
-        total_put_oi=total_pe_oi,
-        pcr=pcr,
-        market_bias=bias,
-        max_call_oi_strike=max_ce_strike,
-        max_call_oi=max_ce_oi,
-        max_put_oi_strike=max_pe_strike,
-        max_put_oi=max_pe_oi,
-        atm_ce_ltp=round(ce_ltp, 2),
-        atm_pe_ltp=round(pe_ltp, 2),
-        atm_ce_iv=round(ce_iv, 2),
-        atm_pe_iv=round(pe_iv, 2),
-        lot_size=lot_size,
-        suggested_option=suggested_opt,
-        suggested_ltp=round(opt_ltp, 2),
-        suggested_lots=suggested_lots,
-        estimated_premium_inr=round(suggested_lots * cost_per_lot, 2),
-        stop_loss_premium=sl_prem,
-        target_premium=tgt_prem,
-        notes=notes,
-    )
-
-
-def print_fno_report(summary: OptionChainSummary) -> str:
-    lines = [
-        "=" * 66,
-        f"  F&O OPTION CHAIN: {summary.index}  |  Expiry: {summary.expiry}",
-        "=" * 66,
-        f"  Spot Price       : ₹{summary.spot_price:,.2f}      ATM Strike : {summary.atm_strike}",
-        f"  PCR (Put/Call)   : {summary.pcr:.2f}           Bias       : {summary.market_bias}",
-        f"  Max Call OI (Res): {summary.max_call_oi_strike} ({summary.max_call_oi:,} OI)",
-        f"  Max Put OI (Sup) : {summary.max_put_oi_strike} ({summary.max_put_oi:,} OI)",
-        f"  ATM CE / PE LTP  : ₹{summary.atm_ce_ltp:.2f} (IV {summary.atm_ce_iv}%) / ₹{summary.atm_pe_ltp:.2f} (IV {summary.atm_pe_iv}%)",
-        "-" * 66,
-        f"  SUGGESTED CONTRACT : {summary.suggested_option} (Lot Size: {summary.lot_size})",
-        f"  Entry LTP: ₹{summary.suggested_ltp:.2f} | SL (-25%): ₹{summary.stop_loss_premium:.2f} | Target (+50%): ₹{summary.target_premium:.2f}",
-        f"  Safe Lots: {summary.suggested_lots} lot(s) | Capital Required: ₹{summary.estimated_premium_inr:,.2f}",
-        "-" * 66,
-        "  NOTES:",
-    ]
-    for n in summary.notes:
-        lines.append(f"    • {n}")
-    lines.append("=" * 66)
-    report = "\n".join(lines)
-    print(report)
-    return report
-
-
-# =============================================================================
-# 8. TIME MACHINE — 10,000-RUN MONTE CARLO OUTCOME SIMULATOR
-# =============================================================================
-
-def run_time_machine(
-    candles: List[Candle],
-    entry: float,
-    stop_loss: float,
-    target: float,
-    runs: int = 10000,
-    horizon_bars: int = 15,
-    risk_inr: float = 200.0,
-    seed: int = 108,
-) -> SimulationResult:
-    if len(candles) < 15 or entry <= stop_loss or target <= entry:
-        return SimulationResult(0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, "INSUFFICIENT_DATA")
-
-    pool: List[Tuple[float, float, float]] = []
-    for i in range(1, len(candles)):
-        prev_c = candles[i - 1].close
-        c = candles[i]
-        if prev_c <= 0:
-            continue
-        pool.append(((c.high - prev_c) / prev_c, (c.low - prev_c) / prev_c, (c.close - prev_c) / prev_c))
-
-    rng = random.Random(seed)
-    wins = losses = timeouts = 0
-    resolve_bars: List[int] = []
-    r_outcomes: List[float] = []
-    risk_per_share = entry - stop_loss
-    rr = (target - entry) / risk_per_share
-    pool_len = len(pool)
-
-    for _ in range(runs):
-        price = entry
-        resolved = False
-        for step in range(1, horizon_bars + 1):
-            r_h, r_l, r_c = pool[rng.randrange(pool_len)]
-            if price * (1.0 + r_l) <= stop_loss:
-                losses += 1
-                r_outcomes.append(-1.0)
-                resolve_bars.append(step)
-                resolved = True
-                break
-            if price * (1.0 + r_h) >= target:
-                wins += 1
-                r_outcomes.append(rr)
-                resolve_bars.append(step)
-                resolved = True
-                break
-            price = max(0.05, price * (1.0 + r_c))
-
-        if not resolved:
-            timeouts += 1
-            r_outcomes.append((price - entry) / risk_per_share)
-            resolve_bars.append(horizon_bars)
-
-    win_p = (wins / runs) * 100.0
-    loss_p = (losses / runs) * 100.0
-    timeout_p = (timeouts / runs) * 100.0
-    exp_r = sum(r_outcomes) / runs
-    exp_pnl = exp_r * risk_inr
-    med_bars = statistics.median(resolve_bars) if resolve_bars else float(horizon_bars)
-
-    if exp_r >= 0.25 and win_p >= 45.0:
-        verdict = "STRONG EDGE"
-    elif exp_r > 0.0:
-        verdict = "MODERATE EDGE"
-    else:
-        verdict = "AVOID (NEGATIVE EV)"
-
-    return SimulationResult(
-        runs=runs,
-        win_prob_pct=round(win_p, 1),
-        loss_prob_pct=round(loss_p, 1),
-        timeout_prob_pct=round(timeout_p, 1),
-        expected_r=round(exp_r, 3),
-        expected_pnl_inr=round(exp_pnl, 2),
-        median_bars_to_resolve=round(med_bars, 1),
-        verdict=verdict,
-    )
-
-
-# =============================================================================
-# 9. POSITION SIZER & PRE-TRADE RISK GUARD
-# =============================================================================
-
-def size_and_validate_trade(
-    setup: SignalSetup,
-    cfg: Dict,
-    sim: Optional[SimulationResult] = None,
-    open_positions_count: int = 0,
-    daily_loss_so_far_inr: float = 0.0,
-) -> PositionPlan:
-    capital = float(cfg["capital_inr"])
-    max_risk_inr = capital * (float(cfg["risk_per_trade_pct"]) / 100.0)
-    investable_cap = capital * (1.0 - float(cfg["cash_buffer_pct"]) / 100.0)
-    max_single_stock_cap = capital * (float(cfg["max_position_pct"]) / 100.0)
-    max_daily_loss_inr = capital * (float(cfg["max_daily_loss_pct"]) / 100.0)
-
-    risk_per_share = max(setup.entry - setup.stop_loss, 0.05)
-    qty_by_risk = int(math.floor(max_risk_inr / risk_per_share))
-    qty_by_cap = int(math.floor(min(investable_cap, max_single_stock_cap) / setup.entry))
-    qty = max(0, min(qty_by_risk, qty_by_cap))
-
-    notes: List[str] = []
-    approved = True
-
-    if qty == 0:
-        approved = False
-        notes.append(
-            f"Qty = 0: Risk budget (₹{max_risk_inr:.0f}) or position cap "
-            f"(₹{max_single_stock_cap:.0f}) too small for ₹{setup.entry:.2f} stock."
-        )
-    if setup.rr_ratio < float(cfg["min_rr_ratio"]):
-        approved = False
-        notes.append(f"R:R {setup.rr_ratio:.2f} is below minimum {cfg['min_rr_ratio']}.")
-    if open_positions_count >= int(cfg["max_open_positions"]):
-        approved = False
-        notes.append(f"Max open positions ({cfg['max_open_positions']}) reached.")
-    if daily_loss_so_far_inr >= max_daily_loss_inr:
-        approved = False
-        notes.append(f"Daily loss limit (₹{max_daily_loss_inr:.0f}) hit — trading paused.")
-    if sim is not None and sim.expected_r <= 0:
-        approved = False
-        notes.append(f"Time Machine rejected: Negative Expected Value ({sim.expected_r:+.2f}R).")
-    if approved:
-        notes.append("All pre-trade risk checks PASSED.")
-
-    return PositionPlan(
-        symbol=setup.symbol,
-        qty=qty,
-        entry=setup.entry,
-        stop_loss=setup.stop_loss,
-        target_1=setup.target_1,
-        target_2=setup.target_2,
-        capital_required_inr=round(qty * setup.entry, 2),
-        max_risk_inr=round(qty * risk_per_share, 2),
-        potential_reward_t1_inr=round(qty * (setup.target_1 - setup.entry), 2),
-        rr_ratio=setup.rr_ratio,
-        risk_approved=approved,
-        risk_notes=notes,
-    )
-
-
-# =============================================================================
-# 10. MULTI-BROKER ADAPTER (DHANHQ v2, UPSTOX v2, ANGEL ONE SMARTAPI)
-# =============================================================================
-
-class MultiBrokerExecutor:
-    """
-    Unified Indian Broker Order Adapter with Automatic CSV/JSON Token Lookup
-    and Double-Lock Paper-Trading Safety.
-    """
-
-    def __init__(
-        self,
-        broker: str = "paper",
-        live_flag: bool = False,
-        resolver: Optional[InstrumentMasterResolver] = None,
-    ):
-        self.broker = broker.strip().lower()
-        self.resolver = resolver
-        env_live = os.environ.get("LIVE_TRADING", "false").strip().lower() == "true"
-        self.live_enabled = bool(live_flag and env_live and self.broker != "paper")
-
-    def _build_payload(
-        self,
-        symbol: str,
-        qty: int,
-        price: float,
-        side: str = "BUY",
-        product: str = "CNC",
-        security_id: str = "",
-    ) -> Tuple[str, Dict[str, str], Dict]:
-        resolved_token = security_id
-        if not resolved_token and self.resolver is not None:
-            match = self.resolver.resolve_equity(symbol)
-            if match:
-                resolved_token = match.token
-
-        if self.broker == "dhan":
-            url = "https://api.dhan.co/v2/orders"
-            headers = {
-                "Content-Type": "application/json",
-                "access-token": os.environ.get("DHAN_ACCESS_TOKEN", ""),
-            }
-            payload = {
-                "dhanClientId": os.environ.get("DHAN_CLIENT_ID", ""),
-                "transactionType": side.upper(),
-                "exchangeSegment": "NSE_EQ",
-                "productType": "CNC" if product == "CNC" else "INTRADAY",
-                "orderType": "LIMIT",
-                "validity": "DAY",
-                "securityId": resolved_token or f"<UNRESOLVED_DHAN_ID:{symbol}>",
-                "quantity": qty,
-                "price": price,
-            }
-            return url, headers, payload
-
-        if self.broker == "upstox":
-            url = "https://api.upstox.com/v2/order/place"
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {os.environ.get('UPSTOX_ACCESS_TOKEN', '')}",
-            }
-            payload = {
-                "quantity": qty,
-                "product": "D" if product == "CNC" else "I",
-                "validity": "DAY",
-                "price": price,
-                "tag": "indian_ai_engine",
-                "instrument_token": resolved_token or f"<UNRESOLVED_UPSTOX_KEY:{symbol}>",
-                "order_type": "LIMIT",
-                "transaction_type": side.upper(),
-                "disclosed_quantity": 0,
-                "trigger_price": 0,
-                "is_amo": False,
-            }
-            return url, headers, payload
-
-        if self.broker == "angel":
-            url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/placeOrder"
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "X-UserType": "USER",
-                "X-SourceID": "WEB",
-                "X-PrivateKey": os.environ.get("ANGEL_API_KEY", ""),
-                "Authorization": f"Bearer {os.environ.get('ANGEL_JWT_TOKEN', '')}",
-            }
-            payload = {
-                "variety": "NORMAL",
-                "tradingsymbol": f"{symbol}-EQ",
-                "symboltoken": resolved_token or f"<UNRESOLVED_ANGEL_TOKEN:{symbol}>",
-                "transactiontype": side.upper(),
-                "exchange": "NSE",
-                "ordertype": "LIMIT",
-                "producttype": "DELIVERY" if product == "CNC" else "INTRADAY",
-                "duration": "DAY",
-                "price": str(price),
-                "quantity": str(qty),
-            }
-            return url, headers, payload
-
-        return "paper://local-simulator", {}, {
-            "broker": "PAPER",
-            "symbol": symbol,
-            "side": side.upper(),
-            "qty": qty,
-            "price": price,
-            "product": product,
-        }
-
-    def execute_order(
-        self,
-        symbol: str,
-        qty: int,
-        price: float,
-        side: str = "BUY",
-        product: str = "CNC",
-        security_id: str = "",
-    ) -> Dict:
-        url, headers, payload = self._build_payload(symbol, qty, price, side, product, security_id)
-        token_val = (
-            payload.get("securityId")
-            or payload.get("instrument_token")
-            or payload.get("symboltoken")
-            or "PAPER"
-        )
-
-        if not self.live_enabled:
-            return {
-                "status": "PAPER_SIMULATED",
-                "broker": self.broker.upper(),
-                "resolved_token": token_val,
-                "endpoint": url,
-                "payload": payload,
-                "note": "No live order sent (set LIVE_TRADING=true and pass --live to enable).",
-            }
-
-        if any(str(v).startswith("<UNRESOLVED_") for v in payload.values()):
-            return {
-                "status": "BLOCKED_UNRESOLVED_TOKEN",
-                "broker": self.broker.upper(),
-                "resolved_token": token_val,
-                "note": "Auto-CSV could not resolve broker token for this symbol.",
-            }
-
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")
-                return {
-                    "status": "LIVE_SUBMITTED",
-                    "broker": self.broker.upper(),
-                    "resolved_token": token_val,
-                    "http_status": resp.status,
-                    "response": body,
-                }
-        except urllib.error.HTTPError as e:
-            return {
-                "status": "BROKER_HTTP_ERROR",
-                "broker": self.broker.upper(),
-                "http_status": e.code,
-                "error": e.read().decode("utf-8", errors="ignore"),
-            }
-        except Exception as e:
-            return {"status": "BROKER_ERROR", "broker": self.broker.upper(), "error": str(e)}
-
-
-# =============================================================================
-# 11. TELEGRAM ALERTS & PAPER TRADE JOURNAL
-# =============================================================================
-
-def send_telegram_alert(message: str) -> bool:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = urllib.parse.urlencode(
-        {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
-    ).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
+CRYPTO_WATCHLIST = [
+    "BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD", "ADA-USD"
+]
+
+NSE_SECTORS = {
+    "NIFTY BANK": "^NSEBANK",
+    "NIFTY IT": "^CNXIT",
+    "NIFTY AUTO": "^CNXAUTO",
+    "NIFTY PHARMA": "^CNXPHARMA",
+    "NIFTY METAL": "^CNXMETAL",
+    "NIFTY FMCG": "^CNXFMCG"
+}
+
+def get_currency(symbol):
+    return "$" if symbol.endswith("-USD") else "₹"
+
+def get_greeting():
+    hr = datetime.now().hour
+    if hr < 12:
+        return "Good morning"
+    elif hr < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+# --- TELEGRAM ALERT FUNCTION ---
+def send_telegram_alert(bot_token, chat_id, message):
+    if not bot_token or not chat_id:
+        return False, "Bot Token ya Chat ID missing hai."
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
+        res = requests.post(url, json=payload, timeout=10)
+        if res.status_code == 200:
+            return True, "Alert sent!"
+        return False, f"Error {res.status_code}: {res.text}"
+    except Exception as e:
+        return False, str(e)
+
+# 1. Data Fetching + Indicators
+@st.cache_data(ttl=60)
+def get_market_data(symbol, period, interval):
+    try:
+        df = yf.download(symbol, period=period, interval=interval, progress=False)
+        if df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df.reset_index(inplace=True)
+        time_col = 'Datetime' if 'Datetime' in df.columns else 'Date'
+        df.rename(columns={time_col: 'Time'}, inplace=True)
+
+        df['EMA50'] = df['Close'].ewm(span=50, adjust=False).mean()
+
+        delta = df['Close'].diff()
+        gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+        rs = gain / loss.replace(0, pd.NA)
+        df['RSI'] = (100 - (100 / (1 + rs))).fillna(50.0)
+
+        if 'Volume' in df.columns:
+            df['Vol_MA20'] = df['Volume'].rolling(20).mean().fillna(0)
+        else:
+            df['Volume'] = 0
+            df['Vol_MA20'] = 0
+        return df
     except Exception:
-        return False
+        return None
 
+@st.cache_data(ttl=300)
+def get_sector_flow_data():
+    flow_series = {}
+    summary = []
+    for name, sym in NSE_SECTORS.items():
+        sdf = get_market_data(sym, "5d", "15m")
+        if sdf is not None and len(sdf) > 5:
+            base = float(sdf['Close'].iloc[0])
+            pct_series = ((sdf['Close'] - base) / base) * 100
+            last_pct = round(float(pct_series.iloc[-1]), 2)
+            flow_series[name] = (sdf['Time'].tail(40), pct_series.tail(40))
+            summary.append({
+                "Sector": name,
+                "Symbol": sym,
+                "Change (%)": last_pct,
+                "Price": round(float(sdf['Close'].iloc[-1]), 2)
+            })
+    summary.sort(key=lambda x: x["Change (%)"], reverse=True)
+    return flow_series, summary
 
-def log_paper_trade(
-    setup: SignalSetup, plan: PositionPlan, sim: SimulationResult, broker_res: Dict
-) -> None:
-    records: List[Dict] = []
-    if os.path.exists(JOURNAL_PATH):
-        try:
-            with open(JOURNAL_PATH, "r", encoding="utf-8") as f:
-                records = json.load(f)
-        except Exception:
-            records = []
+@st.cache_data(ttl=300)
+def get_mtf_trends(symbol):
+    trends = {}
+    for label, pd_val, int_val in [("1H Trend", "1mo", "1h"), ("1D Trend", "6mo", "1d")]:
+        t_df = get_market_data(symbol, pd_val, int_val)
+        if t_df is not None and len(t_df) > 10:
+            last_c = float(t_df['Close'].iloc[-1])
+            last_e = float(t_df['EMA50'].iloc[-1])
+            trends[label] = "BULLISH 🟢" if last_c > last_e else "BEARISH 🔴"
+        else:
+            trends[label] = "N/A"
+    return trends
 
-    records.append(
-        {
-            "timestamp_ist": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
-            "setup": asdict(setup),
-            "plan": asdict(plan),
-            "time_machine": asdict(sim),
-            "broker_execution": broker_res,
-        }
-    )
-    with open(JOURNAL_PATH, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+# 2. SMC Detection Functions
+def detect_fvg(df, max_fvgs=4):
+    fvgs = []
+    for i in range(2, len(df)):
+        if df['Low'].iloc[i] > df['High'].iloc[i-2]:
+            fvgs.append({'Type': 'Bullish FVG', 'Time': df['Time'].iloc[i-1], 'Top': round(float(df['Low'].iloc[i]), 2), 'Bottom': round(float(df['High'].iloc[i-2]), 2)})
+        elif df['High'].iloc[i] < df['Low'].iloc[i-2]:
+            fvgs.append({'Type': 'Bearish FVG', 'Time': df['Time'].iloc[i-1], 'Top': round(float(df['Low'].iloc[i-2]), 2), 'Bottom': round(float(df['High'].iloc[i]), 2)})
+    return fvgs[-max_fvgs:]
 
+def detect_order_blocks(df, max_obs=3):
+    obs = []
+    for i in range(2, len(df) - 1):
+        curr = df.iloc[i]
+        nxt = df.iloc[i+1]
+        if curr['Close'] < curr['Open'] and nxt['Close'] > nxt['Open']:
+            if nxt['Close'] > curr['High'] and (nxt['Close'] - nxt['Open']) > 1.5 * (curr['Open'] - curr['Close']):
+                obs.append({'Type': 'Bullish OB', 'Time': curr['Time'], 'High': round(float(curr['High']), 2), 'Low': round(float(curr['Low']), 2), 'Idx': i})
+        elif curr['Close'] > curr['Open'] and nxt['Close'] < nxt['Open']:
+            if nxt['Close'] < curr['Low'] and (nxt['Open'] - nxt['Close']) > 1.5 * (curr['Close'] - curr['Open']):
+                obs.append({'Type': 'Bearish OB', 'Time': curr['Time'], 'High': round(float(curr['High']), 2), 'Low': round(float(curr['Low']), 2), 'Idx': i})
+    return obs[-max_obs:]
 
-# =============================================================================
-# 12. REPORTING & CLI WORKFLOW
-# =============================================================================
+def detect_structure(df, swing_len=3, max_events=5):
+    events = []
+    if len(df) < swing_len * 2 + 5:
+        return events
+    highs, lows, closes, times = df['High'].values, df['Low'].values, df['Close'].values, df['Time'].values
+    last_sh = last_sh_time = last_sl = last_sl_time = structure_trend = None
+    sh_broken = sl_broken = False
 
-def print_trade_report(
-    setup: SignalSetup, plan: PositionPlan, sim: SimulationResult, broker_res: Optional[Dict] = None
-) -> str:
-    status_badge = "APPROVED" if plan.risk_approved else "BLOCKED BY RISK GUARD"
-    lines = [
-        "=" * 66,
-        f"  {setup.symbol} ({setup.company})  |  {setup.mode}: {setup.setup_name}",
-        f"  Score: {setup.score}/100  |  Status: {status_badge}",
-        "=" * 66,
-        f"  Entry      : ₹{setup.entry:,.2f}      EMA20/50 : ₹{setup.ema20:,.2f} / ₹{setup.ema50:,.2f}",
-        f"  Stop-Loss  : ₹{setup.stop_loss:,.2f}      RSI(14)  : {setup.rsi14:.1f}  |  RVOL: {setup.rvol:.2f}x",
-        f"  Target 1   : ₹{setup.target_1:,.2f}      ATR(14)  : ₹{setup.atr14:.2f} |  Pattern: {setup.candle_pattern}",
-        f"  Target 2   : ₹{setup.target_2:,.2f}      R:R (T1) : 1:{setup.rr_ratio:.2f}",
-        "-" * 66,
-        f"  POSITION SIZING : Qty = {plan.qty} shares | Capital = ₹{plan.capital_required_inr:,.2f}",
-        f"  RISK / REWARD   : Max Loss = ₹{plan.max_risk_inr:,.2f} | Target 1 Profit = ₹{plan.potential_reward_t1_inr:,.2f}",
-        "-" * 66,
-        f"  TIME MACHINE ({sim.runs:,} Monte Carlo Runs):",
-        f"    Win Prob: {sim.win_prob_pct:.1f}% | Loss Prob: {sim.loss_prob_pct:.1f}% | Timeout: {sim.timeout_prob_pct:.1f}%",
-        f"    Expected Value: {sim.expected_r:+.3f}R (₹{sim.expected_pnl_inr:+,.2f}) | Median Bars: {sim.median_bars_to_resolve}",
-        f"    Verdict: {sim.verdict}",
-        "-" * 66,
-        "  REASONS:",
-    ]
-    for r in setup.reasons:
-        lines.append(f"    • {r}")
-    lines.append("  RISK GUARD:")
-    for n in plan.risk_notes:
-        lines.append(f"    • {n}")
-    if broker_res:
-        lines.append(
-            f"  BROKER ({broker_res.get('broker', 'PAPER')}): {broker_res.get('status')} "
-            f"| Token: {broker_res.get('resolved_token', 'N/A')}"
-        )
-    lines.append("=" * 66)
-    report = "\n".join(lines)
-    print(report)
-    return report
+    for i in range(swing_len, len(df) - swing_len):
+        if highs[i] == max(highs[i - swing_len: i + swing_len + 1]):
+            last_sh, last_sh_time, sh_broken = float(highs[i]), times[i], False
+        if lows[i] == min(lows[i - swing_len: i + swing_len + 1]):
+            last_sl, last_sl_time, sl_broken = float(lows[i]), times[i], False
 
+        check_idx = i + swing_len
+        c_close, c_time = float(closes[check_idx]), times[check_idx]
 
-def run_scan(
-    mode: str,
-    symbols: List[Tuple[str, str]],
-    cfg: Dict,
-    executor: MultiBrokerExecutor,
-    demo: bool = False,
-    notify_telegram: bool = False,
-    save_journal: bool = False,
-) -> List[Tuple[SignalSetup, PositionPlan, SimulationResult]]:
-    _, market_msg = is_nse_market_open()
-    print(f"\n[Indian AI Trading Engine] Mode: {mode.upper()} | Broker: {executor.broker.upper()} | {market_msg}")
-    print(
-        f"Capital: ₹{cfg['capital_inr']:,.0f} | Risk/Trade: {cfg['risk_per_trade_pct']}% "
-        f"| Live Execution: {executor.live_enabled}\n"
-    )
+        if last_sh is not None and not sh_broken and c_close > last_sh:
+            label = "CHoCH" if structure_trend == "bearish" else "BOS"
+            color = "#00FFAA" if label == "CHoCH" else "#00BFFF"
+            events.append({"Label": label, "Dir": "up", "Start_Time": last_sh_time, "Break_Time": c_time, "Level": round(last_sh, 2), "Color": color})
+            structure_trend, sh_broken = "bullish", True
+        elif last_sl is not None and not sl_broken and c_close < last_sl:
+            label = "CHoCH" if structure_trend == "bullish" else "BOS"
+            color = "#FF3366" if label == "CHoCH" else "#FF8C00"
+            events.append({"Label": label, "Dir": "down", "Start_Time": last_sl_time, "Break_Time": c_time, "Level": round(last_sl, 2), "Color": color})
+            structure_trend, sl_broken = "bearish", True
+    return events[-max_events:]
 
-    if executor.resolver is not None:
-        executor.resolver.load()
+def generate_trade_plan(df, obs, capital, risk_pct, rr1, rr2, use_conf_filter=False):
+    last_price = float(df['Close'].iloc[-1])
+    last_ema = float(df['EMA50'].iloc[-1])
+    last_rsi = round(float(df['RSI'].iloc[-1]), 1)
+    last_vol = float(df['Volume'].iloc[-1])
+    vol_ma = float(df['Vol_MA20'].iloc[-1])
+    trend = "BULLISH 🟢" if last_price > last_ema else "BEARISH 🔴"
 
-    found: List[Tuple[SignalSetup, PositionPlan, SimulationResult]] = []
-    interval = "1d" if mode == "swing" else "5m"
-    range_str = "6mo" if mode == "swing" else "5d"
-    horizon = 15 if mode == "swing" else 20
-    product = "CNC" if mode == "swing" else "INTRADAY"
+    if not obs:
+        return None, last_price, trend, last_rsi, "Koi strong Order Block detect nahi hua."
 
-    for idx, (sym, comp) in enumerate(symbols):
-        try:
-            if demo:
-                candles = generate_synthetic_candles(
-                    base_price=800.0 + idx * 175.0,
-                    count=120,
-                    interval_sec=86400 if mode == "swing" else 300,
-                    seed=100 + idx,
-                    pullback_ending=(idx % 2 == 0),
-                )
-            else:
-                candles = fetch_yahoo_candles(sym, interval=interval, range_str=range_str)
-                time.sleep(0.15)
-
-            setup = (
-                analyze_swing_setup(sym, comp, candles, cfg)
-                if mode == "swing"
-                else analyze_intraday_orb(sym, comp, candles, cfg)
-            )
-            if not setup:
-                continue
-
-            max_risk_inr = cfg["capital_inr"] * (cfg["risk_per_trade_pct"] / 100.0)
-            sim = run_time_machine(
-                candles=candles,
-                entry=setup.entry,
-                stop_loss=setup.stop_loss,
-                target=setup.target_1,
-                runs=int(cfg["monte_carlo_runs"]),
-                horizon_bars=horizon,
-                risk_inr=max_risk_inr,
-            )
-            plan = size_and_validate_trade(setup, cfg, sim=sim)
-            found.append((setup, plan, sim))
-        except Exception as exc:
-            print(f"  [Skip] {sym}: {exc}")
-
-    found.sort(key=lambda x: (x[1].risk_approved, x[0].score, x[2].expected_r), reverse=True)
-
-    if not found:
-        print("Koi high-probability setup abhi trigger nahi hua.")
-        return []
-
-    print(f"\nTotal Setups Found: {len(found)}\n")
-    for setup, plan, sim in found[:10]:
-        broker_res = None
-        if plan.risk_approved and plan.qty > 0:
-            broker_res = executor.execute_order(
-                symbol=setup.symbol,
-                qty=plan.qty,
-                price=setup.entry,
-                side="BUY",
-                product=product,
-            )
-        print_trade_report(setup, plan, sim, broker_res=broker_res)
-        if save_journal and plan.risk_approved:
-            log_paper_trade(setup, plan, sim, broker_res or {})
-        if notify_telegram and plan.risk_approved:
-            msg = (
-                f"<b>{setup.symbol} ({setup.setup_name})</b>\n"
-                f"Entry: ₹{setup.entry:.2f} | SL: ₹{setup.stop_loss:.2f} | T1: ₹{setup.target_1:.2f}\n"
-                f"Qty: {plan.qty} | Win Prob: {sim.win_prob_pct:.1f}% | EV: {sim.expected_r:+.2f}R"
-            )
-            send_telegram_alert(msg)
-    return found
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Indian AI Trading Engine (NSE / Nifty 50 + F&O + Multi-Broker + Auto CSV)"
-    )
-    p.add_argument("--mode", choices=["swing", "intraday", "fno"], default="swing", help="Trading mode")
-    p.add_argument("--symbol", type=str, default="", help="Single NSE symbol to analyze (e.g. RELIANCE, TCS)")
-    p.add_argument("--index", choices=["NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"], default="NIFTY", help="F&O index")
-    p.add_argument("--broker", choices=["paper", "dhan", "upstox", "angel"], default="paper", help="Broker adapter")
-    p.add_argument("--refresh-master", action="store_true", help="Force re-download today's broker CSV/JSON master")
-    p.add_argument("--live", action="store_true", help="Enable live broker API (also requires LIVE_TRADING=true env)")
-    p.add_argument("--capital", type=float, default=DEFAULT_CONFIG["capital_inr"], help="Capital in INR (₹)")
-    p.add_argument("--risk", type=float, default=DEFAULT_CONFIG["risk_per_trade_pct"], help="Risk % per trade")
-    p.add_argument("--limit", type=int, default=15, help="Max Nifty 50 stocks to scan (default: 15, max: 50)")
-    p.add_argument("--demo", action="store_true", help="Run offline demo with synthetic NSE/F&O data")
-    p.add_argument("--telegram", action="store_true", help="Send approved setups to Telegram (needs env vars)")
-    p.add_argument("--journal", action="store_true", help="Log approved setups to trade_journal.json")
-    return p
-
-
-def main() -> None:
-    parser = build_arg_parser()
-    args, _ = parser.parse_known_args()
-
-    cfg = dict(DEFAULT_CONFIG)
-    cfg["capital_inr"] = max(500.0, args.capital)
-    cfg["risk_per_trade_pct"] = max(0.25, min(5.0, args.risk))
-
-    if args.mode == "fno":
-        _, market_msg = is_nse_market_open()
-        print(f"\n[Indian AI Trading Engine] Mode: F&O OPTION CHAIN | {market_msg}")
-        summary = analyze_fno_option_chain(args.index, cfg, demo=args.demo)
-        print_fno_report(summary)
-        if args.telegram:
-            msg = (
-                f"<b>{summary.index} F&O ({summary.expiry})</b>\n"
-                f"Spot: ₹{summary.spot_price:,.2f} | PCR: {summary.pcr:.2f} ({summary.market_bias})\n"
-                f"Res: {summary.max_call_oi_strike} | Sup: {summary.max_put_oi_strike}\n"
-                f"Idea: {summary.suggested_option} @ ₹{summary.suggested_ltp:.2f} ({summary.suggested_lots} lot)"
-            )
-            send_telegram_alert(msg)
-        return
-
-    resolver = InstrumentMasterResolver(
-        broker=args.broker, demo=args.demo, refresh=args.refresh_master
-    )
-    executor = MultiBrokerExecutor(broker=args.broker, live_flag=args.live, resolver=resolver)
-
-    if args.symbol:
-        sym = args.symbol.strip().upper().replace(".NS", "")
-        comp = dict(NIFTY_50).get(sym, sym)
-        symbols = [(sym, comp)]
+    latest_ob = obs[-1]
+    if latest_ob['Type'] == 'Bullish OB' and last_price > last_ema:
+        if use_conf_filter:
+            if not ((50 <= last_rsi <= 75) and (True if vol_ma == 0 else last_vol >= vol_ma * 0.9)):
+                return None, last_price, trend, last_rsi, f"Filter Wait: RSI ({last_rsi}) ya Volume pending."
+        entry = latest_ob['High']
+        sl = round(latest_ob['Low'] * 0.999, 2)
+        risk_per_unit = entry - sl
+        t1 = round(entry + (risk_per_unit * rr1), 2)
+        t2 = round(entry + (risk_per_unit * rr2), 2)
+        direction = "BUY / LONG 🟢"
+    elif latest_ob['Type'] == 'Bearish OB' and last_price < last_ema:
+        if use_conf_filter:
+            if not ((25 <= last_rsi <= 50) and (True if vol_ma == 0 else last_vol >= vol_ma * 0.9)):
+                return None, last_price, trend, last_rsi, f"Filter Wait: RSI ({last_rsi}) ya Volume pending."
+        entry = latest_ob['Low']
+        sl = round(latest_ob['High'] * 1.001, 2)
+        risk_per_unit = sl - entry
+        t1 = round(entry - (risk_per_unit * rr1), 2)
+        t2 = round(entry - (risk_per_unit * rr2), 2)
+        direction = "SELL / SHORT 🔴"
     else:
-        symbols = NIFTY_50[: max(1, min(args.limit, len(NIFTY_50)))]
+        return None, last_price, trend, last_rsi, f"Wait: Latest OB ({latest_ob['Type']}) aur 50 EMA ({trend}) align nahi hain."
 
-    run_scan(
-        mode=args.mode,
-        symbols=symbols,
-        cfg=cfg,
-        executor=executor,
-        demo=args.demo,
-        notify_telegram=args.telegram,
-        save_journal=args.journal,
+    risk_amount = capital * (risk_pct / 100)
+    qty = int(risk_amount / risk_per_unit) if risk_per_unit > 0 else 0
+
+    return {
+        'direction': direction, 'ob_type': latest_ob['Type'],
+        'ob_low': latest_ob['Low'], 'ob_high': latest_ob['High'],
+        'entry': round(entry, 2), 'sl': sl, 't1': t1, 't2': t2,
+        'risk_pts': round(risk_per_unit, 2), 'risk_amt': round(risk_amount, 2), 'qty': qty
+    }, last_price, trend, last_rsi, None
+
+def run_smc_backtest(df, rr_target, capital, risk_pct):
+    trades = []
+    obs = detect_order_blocks(df, max_obs=100)
+    risk_amt = capital * (risk_pct / 100)
+    for ob in obs:
+        idx = ob['Idx']
+        if idx + 2 >= len(df):
+            continue
+        candle_close, candle_ema = float(df['Close'].iloc[idx + 1]), float(df['EMA50'].iloc[idx + 1])
+        if ob['Type'] == 'Bullish OB' and candle_close > candle_ema:
+            direction, entry, sl = "BUY 🟢", ob['High'], round(ob['Low'] * 0.999, 2)
+            risk_pts = entry - sl
+            if risk_pts <= 0:
+                continue
+            target = round(entry + risk_pts * rr_target, 2)
+        elif ob['Type'] == 'Bearish OB' and candle_close < candle_ema:
+            direction, entry, sl = "SELL 🔴", ob['Low'], round(ob['High'] * 1.001, 2)
+            risk_pts = sl - entry
+            if risk_pts <= 0:
+                continue
+            target = round(entry - risk_pts * rr_target, 2)
+        else:
+            continue
+
+        result, pnl = "OPEN ⏳", 0.0
+        for j in range(idx + 2, len(df)):
+            hi, lo = float(df['High'].iloc[j]), float(df['Low'].iloc[j])
+            if "BUY" in direction:
+                if lo <= sl:
+                    result, pnl = "LOSS ❌", -risk_amt
+                    break
+                elif hi >= target:
+                    result, pnl = "WIN ✅", risk_amt * rr_target
+                    break
+            else:
+                if hi >= sl:
+                    result, pnl = "LOSS ❌", -risk_amt
+                    break
+                elif lo <= target:
+                    result, pnl = "WIN ✅", risk_amt * rr_target
+                    break
+        trades.append({"Time": str(ob['Time'])[:16], "Type": direction, "Entry": entry, "SL": sl, f"Target (1:{rr_target})": target, "Result": result, "Est. P&L": round(pnl, 2)})
+    return pd.DataFrame(trades)
+
+def make_mini_sparkline(df, is_bull=True):
+    sub = df.tail(30)
+    color = "#34d399" if is_bull else "#f87171"
+    fill = "rgba(52, 211, 153, 0.12)" if is_bull else "rgba(248, 113, 113, 0.12)"
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=list(range(len(sub))), y=sub['Close'],
+        mode='lines', line=dict(color=color, width=2),
+        fill='tozeroy', fillcolor=fill
+    ))
+    fig.update_layout(
+        template="plotly_dark", height=95,
+        margin=dict(l=0, r=0, t=5, b=0),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(visible=False), yaxis=dict(visible=False),
+        showlegend=False
     )
+    return fig
 
+# --- SIDEBAR CONTROLS ---
+st.sidebar.title("⚙️ OrderBlock Controls")
+col_tf, col_pd = st.sidebar.columns(2)
+with col_tf:
+    interval = st.selectbox("Timeframe", ["5m", "15m", "30m", "1h", "1d"], index=1)
+with col_pd:
+    period_options = ["1d", "5d", "1mo"] if interval in ["5m", "15m", "30m"] else ["1mo", "3mo", "6mo", "1y"]
+    period = st.selectbox("Data Period", period_options, index=1 if len(period_options) > 1 else 0)
 
-if __name__ == "__main__":
-    main()
+chart_candles = st.sidebar.slider("Chart Zoom (Candles)", 30, 150, 65, 5)
+enable_auto_refresh = st.sidebar.toggle("🔄 Auto-Refresh", value=False)
+refresh_min = st.sidebar.selectbox("Refresh Interval", [1, 3, 5], index=0, format_func=lambda x: f"Har {x} min")
+refresh_sec = refresh_min * 60 if enable_auto_refresh else None
+
+st.sidebar.markdown("---")
+use_conf_filter = st.sidebar.checkbox("⚡ RSI + Volume Filter", value=False)
+capital = st.sidebar.number_input("Trading Capital", min_value=5000, value=100000, step=5000)
+risk_pct = st.sidebar.slider("Risk per Trade (%)", 0.5, 5.0, 1.0, 0.5)
+rr1 = st.sidebar.number_input("Target 1 (R:R)", min_value=1.0, value=2.0, step=0.5)
+rr2 = st.sidebar.number_input("Target 2 (R:R)", min_value=1.5, value=3.0, step=0.5)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📲 Telegram Alerts")
+tg_token = st.sidebar.text_input("Bot Token", type="password")
+tg_chat_id = st.sidebar.text_input("Chat ID")
+only_ob_fvg = st.sidebar.checkbox("Sirf High-Prob (OB + FVG)", value=True)
+
+if st.sidebar.button("🔔 Test Telegram", use_container_width=True):
+    ok, msg = send_telegram_alert(tg_token, tg_chat_id, "✅ *OrderBlock Pro Bot Connected!*")
+    st.sidebar.success("Sent!") if ok else st.sidebar.error(msg)
+
+if st.sidebar.button("🔄 Refresh Data", use_container_width=True):
+    st.cache_data.clear()
+
+# --- TOP HEADER ---
+st.markdown(f"""
+<div style="display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; border-bottom:1px solid #1f2937; margin-bottom:15px;">
+    <div>
+        <div style="font-size:22px; font-weight:800; letter-spacing:-0.5px;">⚡ OrderBlock <span style="color:#818cf8;">Pro</span></div>
+        <div class="muted">{get_greeting()}, Kunal • NSE / BSE / Crypto Terminal</div>
+    </div>
+    <div style="background:linear-gradient(90deg,#6366f1,#8b5cf6); color:white; padding:6px 14px; border-radius:20px; font-size:12px; font-weight:700;">
+        ● LIVE
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+tab_home, tab_chart, tab_scan, tab_bt, tab_risk, tab_journal = st.tabs([
+    "🔥 Market & Flow",
+    "📊 Chart",
+    "🔍 Scanner",
+    "⏳ Backtest",
+    "🛡️ Risk",
+    "📓 Journal"
+])
+
+symbol_map = {
+    "Bank Nifty (^NSEBANK)": "^NSEBANK",
+    "Nifty 50 (^NSEI)": "^NSEI",
+    "Sensex (^BSESN)": "^BSESN",
+    "Bitcoin 24/7 (BTC-USD)": "BTC-USD",
+    "Ethereum 24/7 (ETH-USD)": "ETH-USD",
+    "Solana 24/7 (SOL-USD)": "SOL-USD"
+}
+
+# ==========================================
+# TAB 1: MARKET & SECTOR FLOW (ORDERBLOCK HOME)
+# ==========================================
+with tab_home:
+    st.markdown("#### 🌊 SECTOR FLOW (5D Normalized %)")
+    with st.spinner("NSE Sectors load ho rahe hain..."):
+        flow_series, sector_summary = get_sector_flow_data()
+
+    if flow_series:
+        s_fig = go.Figure()
+        for sec_name, (t_vals, p_vals) in flow_series.items():
+            last_v = float(p_vals.iloc[-1])
+            line_col = "#34d399" if last_v >= 0 else "#f87171"
+            s_fig.add_trace(go.Scatter(
+                x=list(range(len(p_vals))), y=p_vals,
+                mode='lines', name=f"{sec_name} ({last_v:+.2f}%)",
+                line=dict(color=line_col, width=2)
+            ))
+        s_fig.add_hline(y=0, line_dash="dot", line_color="#475569")
+        s_fig.update_layout(
+            template="plotly_dark", height=260,
+            paper_bgcolor="#0e131d", plot_bgcolor="#0e131d",
+            margin=dict(l=10, r=10, t=10, b=10),
+            xaxis=dict(visible=False),
+            yaxis=dict(ticksuffix="%", gridcolor="#1f2937"),
+            legend=dict(orientation="h", yanchor="top", y=-0.05, font=dict(size=10))
+        )
+        st.plotly_chart(s_fig, use_container_width=True)
+
+        # Strongest & Weakest Cards
+        c_str, c_weak = st.columns(2)
+        with c_str:
+            st.markdown("##### 📈 STRONGEST SECTORS")
+            for sec in sector_summary[:3]:
+                st.markdown(f"""
+                <div class="ob-card-bull">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <div><b>{sec['Sector']}</b> <span class="badge-tag">BROAD</span></div>
+                        <div class="green-txt">{sec['Change (%)']:+.2f}%</div>
+                    </div>
+                    <div class="muted" style="margin-top:4px;">LTP: ₹{sec['Price']:,.2f}</div>
+                </div>
+                """, unsafe_allow_html=True)
+        with c_weak:
+            st.markdown("##### 📉 WEAKEST SECTORS")
+            for sec in reversed(sector_summary[-3:]):
+                st.markdown(f"""
+                <div class="ob-card-bear">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <div><b>{sec['Sector']}</b> <span class="badge-tag">BROAD</span></div>
+                        <div class="red-txt">{sec['Change (%)']:+.2f}%</div>
+                    </div>
+                    <div class="muted" style="margin-top:4px;">LTP: ₹{sec['Price']:,.2f}</div>
+                </div>
+                """, unsafe_allow_html=True)
+    else:
+        st.info("Sector flow data abhi available nahi hai.")
+
+    st.markdown("---")
+    st.markdown("#### 🎯 TOP BULLISH & BEARISH SETUP CARDS")
+    if st.button("⚡ Scan Top Setups (Cards View)", type="primary", use_container_width=True):
+        bull_cards, bear_cards = [], []
+        prog = st.progress(0)
+        quick_list = INDIAN_WATCHLIST[:12] + ["BTC-USD", "ETH-USD"]
+        for i, sym in enumerate(quick_list):
+            q_df = get_market_data(sym, period, interval)
+            if q_df is not None and len(q_df) > 15:
+                q_obs = detect_order_blocks(q_df)
+                q_plan, q_price, q_trend, q_rsi, _ = generate_trade_plan(q_df, q_obs, capital, risk_pct, rr1, rr2)
+                if q_plan:
+                    card_obj = {"sym": sym, "price": q_price, "rsi": q_rsi, "plan": q_plan, "df": q_df}
+                    if "BUY" in q_plan['direction']:
+                        bull_cards.append(card_obj)
+                    else:
+                        bear_cards.append(card_obj)
+            prog.progress((i + 1) / len(quick_list))
+        prog.empty()
+
+        cb1, cb2 = st.columns(2)
+        with cb1:
+            st.markdown("##### 🟢 TOP BULLISH")
+            if not bull_cards:
+                st.caption("Abhi koi active Bullish OB setup nahi mila.")
+            for item in bull_cards[:4]:
+                cs = get_currency(item['sym'])
+                p = item['plan']
+                st.markdown(f"""
+                <div class="ob-card-bull">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <div><span class="badge-bull">BULLISH</span> <span class="badge-tag">MOMENTUM</span></div>
+                        <div style="font-size:16px; font-weight:800;">{item['sym']}</div>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; margin-top:10px; font-size:12px;">
+                        <div><span class="muted">OB ZONE</span><br><b>{cs}{p['ob_low']} - {cs}{p['ob_high']}</b></div>
+                        <div><span class="muted">SL (S1)</span><br><b class="red-txt">{cs}{p['sl']}</b></div>
+                        <div><span class="muted">TARGET (R1)</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
+                        <div><span class="muted">R:R</span><br><b>1:{rr1}</b></div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.plotly_chart(make_mini_sparkline(item['df'], is_bull=True), use_container_width=True, key=f"spark_b_{item['sym']}")
+
+        with cb2:
+            st.markdown("##### 🔴 TOP BEARISH")
+            if not bear_cards:
+                st.caption("Abhi koi active Bearish OB setup nahi mila.")
+            for item in bear_cards[:4]:
+                cs = get_currency(item['sym'])
+                p = item['plan']
+                st.markdown(f"""
+                <div class="ob-card-bear">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <div><span class="badge-bear">BEARISH</span> <span class="badge-tag">PRESSURE</span></div>
+                        <div style="font-size:16px; font-weight:800;">{item['sym']}</div>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; margin-top:10px; font-size:12px;">
+                        <div><span class="muted">OB ZONE</span><br><b>{cs}{p['ob_low']} - {cs}{p['ob_high']}</b></div>
+                        <div><span class="muted">SL (R1)</span><br><b class="red-txt">{cs}{p['sl']}</b></div>
+                        <div><span class="muted">TARGET (S1)</span><br><b class="green-txt">{cs}{p['t1']}</b></div>
+                        <div><span class="muted">R:R</span><br><b>1:{rr1}</b></div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.plotly_chart(make_mini_sparkline(item['df'], is_bull=False), use_container_width=True, key=f"spark_s_{item['sym']}")
+
+# ==========================================
+# TAB 2: SINGLE CHART ANALYZER
+# ==========================================
+with tab_chart:
+    c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
+    with c1:
+        market_choice = st.selectbox("Market / Stock / Crypto", list(symbol_map.keys()) + ["Custom Symbol"])
+    with c2:
+        show_ob = st.checkbox("Order Blocks", value=True)
+    with c3:
+        show_fvg = st.checkbox("FVG", value=True)
+    with c4:
+        show_bos = st.checkbox("BOS / CHoCH", value=True)
+    with c5:
+        show_ema = st.checkbox("50 EMA", value=True)
+
+    if market_choice == "Custom Symbol":
+        symbol = st.text_input("Symbol (e.g. RELIANCE.NS / XRP-USD)", value="RELIANCE.NS").strip().upper()
+    else:
+        symbol = symbol_map[market_choice]
+
+    curr_sym = get_currency(symbol)
+
+    def render_live_chart():
+        live_df = get_market_data(symbol, period, interval)
+        if live_df is None:
+            st.error("Data fetch nahi ho paya.")
+            return None, None
+
+        fvgs = detect_fvg(live_df)
+        obs = detect_order_blocks(live_df)
+        struct_events = detect_structure(live_df)
+        live_plan, last_price, trend, last_rsi, wait_msg = generate_trade_plan(
+            live_df, obs, capital, risk_pct, rr1, rr2, use_conf_filter=use_conf_filter
+        )
+        mtf = get_mtf_trends(symbol)
+
+        m1, m2, m3, m4 = st.columns(4)
+        prev_close = float(live_df['Close'].iloc[-2]) if len(live_df) > 1 else last_price
+        m1.metric("Price", f"{curr_sym}{last_price:,.2f}", f"{last_price - prev_close:+.2f}")
+        m2.metric(f"{interval} Trend", trend)
+        m3.metric("RSI (14)", f"{last_rsi}")
+        m4.metric("Signal", live_plan['direction'] if live_plan else "WAIT ⏳")
+
+        st.caption(f"📊 **1H:** {mtf.get('1H Trend')}  |  📅 **1D:** {mtf.get('1D Trend')}  |  🕒 {datetime.now().strftime('%H:%M:%S')}")
+
+        if live_plan:
+            col_b1, col_b2 = st.columns([4, 1])
+            with col_b1:
+                st.success(f"**{live_plan['ob_type']}:** Entry `{curr_sym}{live_plan['entry']}` | SL `{curr_sym}{live_plan['sl']}` | T1 `{curr_sym}{live_plan['t1']}` | T2 `{curr_sym}{live_plan['t2']}` | Qty `{live_plan['qty']}`")
+            with col_b2:
+                if st.button("📲 Telegram", use_container_width=True):
+                    msg = f"🚨 *{symbol}* ({interval})\nSignal: {live_plan['direction']}\nEntry: {curr_sym}{live_plan['entry']}\nSL: {curr_sym}{live_plan['sl']}\nT1: {curr_sym}{live_plan['t1']} | T2: {curr_sym}{live_plan['t2']}"
+                    ok, res = send_telegram_alert(tg_token, tg_chat_id, msg)
+                    st.toast("Sent!" if ok else res)
+        else:
+            st.warning(f"⏳ {wait_msg}")
+
+        time_fmt = "%d %b" if interval == "1d" else "%d %b %H:%M"
+        live_df['Time_Str'] = pd.to_datetime(live_df['Time']).dt.strftime(time_fmt)
+        time_to_str = dict(zip(live_df['Time'], live_df['Time_Str']))
+
+        plot_df = live_df.tail(chart_candles).copy()
+        valid_times = set(plot_df['Time_Str'])
+        first_t, last_t = plot_df['Time_Str'].iloc[0], plot_df['Time_Str'].iloc[-1]
+
+        fig = go.Figure(data=[go.Candlestick(
+            x=plot_df['Time_Str'], open=plot_df['Open'], high=plot_df['High'],
+            low=plot_df['Low'], close=plot_df['Close'], name='Price',
+            increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
+        )])
+
+        if show_ema:
+            fig.add_trace(go.Scatter(x=plot_df['Time_Str'], y=plot_df['EMA50'], line=dict(color='orange', width=1.5), name='50 EMA'))
+        if show_fvg:
+            for fvg in fvgs:
+                x0 = time_to_str.get(fvg['Time'], first_t)
+                if x0 not in valid_times:
+                    x0 = first_t
+                color = "rgba(0, 255, 100, 0.14)" if "Bullish" in fvg['Type'] else "rgba(255, 50, 50, 0.14)"
+                fig.add_shape(type="rect", x0=x0, y0=fvg['Bottom'], x1=last_t, y1=fvg['Top'], fillcolor=color, line_width=0)
+        if show_ob:
+            for ob in obs:
+                x0 = time_to_str.get(ob['Time'], first_t)
+                if x0 not in valid_times:
+                    x0 = first_t
+                fill = "rgba(0, 150, 255, 0.22)" if "Bullish" in ob['Type'] else "rgba(255, 120, 0, 0.22)"
+                border = "deepskyblue" if "Bullish" in ob['Type'] else "orangered"
+                fig.add_shape(type="rect", x0=x0, y0=ob['Low'], x1=last_t, y1=ob['High'], fillcolor=fill, line=dict(color=border, width=1.2))
+        if show_bos:
+            for ev in struct_events:
+                b_t = time_to_str.get(ev['Break_Time'])
+                if b_t not in valid_times:
+                    continue
+                s_t = time_to_str.get(ev['Start_Time'], first_t)
+                if s_t not in valid_times:
+                    s_t = first_t
+                fig.add_shape(type="line", x0=s_t, y0=ev['Level'], x1=b_t, y1=ev['Level'], line=dict(color=ev['Color'], width=1.2, dash="dot"))
+                fig.add_annotation(x=b_t, y=ev['Level'], text=ev['Label'], showarrow=False, yshift=9 if ev['Dir'] == "up" else -9, font=dict(color=ev['Color'], size=9))
+        if live_plan:
+            fig.add_hline(y=live_plan['entry'], line_dash="dash", line_color="#00BFFF", annotation_text=f"ENTRY {live_plan['entry']}", annotation_position="top right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['sl'], line_dash="dash", line_color="#FF4B4B", annotation_text=f"SL {live_plan['sl']}", annotation_position="bottom right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['t1'], line_dash="dot", line_color="#00FF7F", annotation_text=f"T1 {live_plan['t1']}", annotation_position="top right", annotation_font_size=10)
+            fig.add_hline(y=live_plan['t2'], line_dash="dot", line_color="#32CD32", annotation_text=f"T2 {live_plan['t2']}", annotation_position="top right", annotation_font_size=10)
+
+        fig.update_layout(
+            template="plotly_dark", paper_bgcolor="#090c12", plot_bgcolor="#0e131d",
+            xaxis_type="category", xaxis=dict(nticks=6, showgrid=False), yaxis=dict(side="right"),
+            xaxis_rangeslider_visible=False, height=520, margin=dict(l=10, r=10, t=20, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+        )
+        st.plotly_chart(fig, use_container_width=True)
+        return live_df, live_plan
+
+    if enable_auto_refresh and hasattr(st, "fragment"):
+        @st.fragment(run_every=refresh_sec)
+        def auto_chart_wrapper():
+            render_live_chart()
+        auto_chart_wrapper()
+        df = get_market_data(symbol, period, interval)
+        plan = generate_trade_plan(df, detect_order_blocks(df), capital, risk_pct, rr1, rr2, use_conf_filter)[0] if df is not None else None
+    else:
+        df, plan = render_live_chart()
+
+# ==========================================
+# TAB 3: MULTI-MARKET SCANNER
+# ==========================================
+with tab_scan:
+    st.subheader(f"🔍 Multi-Market SMC Scanner ({interval})")
+    scan_market = st.radio("Watchlist:", ["🇮🇳 NSE/BSE", "🪙 24/7 Crypto", "🌍 All"], horizontal=True)
+    base_list = INDIAN_WATCHLIST if "NSE" in scan_market else (CRYPTO_WATCHLIST if "Crypto" in scan_market else INDIAN_WATCHLIST + CRYPTO_WATCHLIST)
+    selected_stocks = st.multiselect("Symbols:", options=base_list, default=base_list)
+    signal_filter = st.selectbox("Filter", ["All Active Setups", "BUY / LONG Only", "SELL / SHORT Only", "Show All"])
+    auto_send_tg = st.checkbox("📲 Auto-send Telegram Alerts", value=False)
+
+    if st.button("🚀 Run Scan", type="primary", use_container_width=True):
+        results, alerts_sent = [], 0
+        prog = st.progress(0)
+        for idx, sym in enumerate(selected_stocks):
+            s_df = get_market_data(sym, period, interval)
+            c_sym = get_currency(sym)
+            if s_df is not None and len(s_df) > 10:
+                s_fvgs, s_obs = detect_fvg(s_df), detect_order_blocks(s_df)
+                s_plan, s_price, s_trend, s_rsi, _ = generate_trade_plan(s_df, s_obs, capital, risk_pct, rr1, rr2, use_conf_filter)
+                has_fvg = bool(s_plan and s_fvgs and (("BUY" in s_plan['direction'] and "Bullish" in s_fvgs[-1]['Type']) or ("SELL" in s_plan['direction'] and "Bearish" in s_fvgs[-1]['Type'])))
+                if auto_send_tg and s_plan and (has_fvg if only_ob_fvg else True):
+                    ok, _ = send_telegram_alert(tg_token, tg_chat_id, f"🚨 *{sym}* ({interval})\n{s_plan['direction']} | Entry {c_sym}{s_plan['entry']} | SL {c_sym}{s_plan['sl']} | T1 {c_sym}{s_plan['t1']}")
+                    if ok:
+                        alerts_sent += 1
+                results.append({
+                    "Symbol": sym, "Price": f"{c_sym}{round(s_price, 2)}", "RSI": s_rsi,
+                    "Signal": s_plan['direction'] if s_plan else "WAIT ⏳",
+                    "Confluence": "YES 🔥" if has_fvg else "No",
+                    "Entry": s_plan['entry'] if s_plan else None,
+                    "SL": s_plan['sl'] if s_plan else None,
+                    "T1": s_plan['t1'] if s_plan else None
+                })
+            prog.progress((idx + 1) / len(selected_stocks))
+        prog.empty()
+        if results:
+            res_df = pd.DataFrame(results)
+            if signal_filter == "All Active Setups":
+                res_df = res_df[res_df["Signal"] != "WAIT ⏳"]
+            elif "BUY" in signal_filter:
+                res_df = res_df[res_df["Signal"].str.contains("BUY")]
+            elif "SELL" in signal_filter:
+                res_df = res_df[res_df["Signal"].str.contains("SELL")]
+            st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+# ==========================================
+# TAB 4: BACKTESTER
+# ==========================================
+with tab_bt:
+    st.subheader(f"⏳ SMC Backtester — {symbol} ({interval})")
+    if df is not None and len(df) > 20:
+        bt_df = run_smc_backtest(df, rr1, capital, risk_pct)
+        if bt_df.empty:
+            st.info("Is period mein koi complete setup nahi mila. Sidebar se Data Period badhayein.")
+        else:
+            closed = bt_df[bt_df["Result"] != "OPEN ⏳"]
+            wins = len(closed[closed["Result"].str.contains("WIN")])
+            losses = len(closed[closed["Result"].str.contains("LOSS")])
+            wr = round((wins / (wins + losses)) * 100, 1) if (wins + losses) > 0 else 0.0
+            b1, b2, b3 = st.columns(3)
+            b1.metric("Total Setups", len(bt_df))
+            b2.metric("Win Rate", f"{wr}%", f"{wins}W / {losses}L")
+            b3.metric("Net P&L", f"{curr_sym}{closed['Est. P&L'].sum():,.2f}")
+            st.dataframe(bt_df, use_container_width=True, hide_index=True)
+
+# ==========================================
+# TAB 5: RISK & EXIT MANAGER
+# ==========================================
+with tab_risk:
+    st.subheader("🛡️ Risk & Partial Exit Manager")
+    col_r1, col_r2 = st.columns(2)
+    with col_r1:
+        daily_limit_pct = st.slider("Max Daily Loss (%)", 1.0, 10.0, 3.0, 0.5)
+        loss_today = st.number_input(f"Aaj ka Loss ({curr_sym})", min_value=0.0, value=0.0, step=500.0)
+        rem = capital * (daily_limit_pct / 100) - loss_today
+        st.error("🛑 STOP TRADING! Daily limit hit.") if rem <= 0 else st.success(f"✅ Safe! Remaining risk budget: {curr_sym}{rem:,.0f}")
+    with col_r2:
+        e_p = st.number_input("Entry", value=float(plan['entry']) if plan else 1000.0)
+        s_p = st.number_input("SL", value=float(plan['sl']) if plan else 980.0)
+        t_q = st.number_input("Qty", min_value=1, value=int(plan['qty']) if plan and plan['qty'] > 0 else 50)
+        rps = abs(e_p - s_p)
+        is_l = e_p >= s_p
+        t1_p = round(e_p + rps * rr1, 2) if is_l else round(e_p - rps * rr1, 2)
+        t2_p = round(e_p + rps * rr2, 2) if is_l else round(e_p - rps * rr2, 2)
+        st.info(f"**T1 ({curr_sym}{t1_p}):** 50% Book ({t_q//2} qty) → SL to Entry\n\n**T2 ({curr_sym}{t2_p}):** Exit rest ({t_q - t_q//2} qty)")
+
+# ==========================================
+# TAB 6: PRO TRADING JOURNAL (SCREENSHOT STYLE)
+# ==========================================
+with tab_journal:
+    if "journal" not in st.session_state:
+        st.session_state.journal = []
+
+    with st.expander("➕ Naya Trade Add Karein / CSV Load Karein", expanded=len(st.session_state.journal) == 0):
+        uploaded_csv = st.file_uploader("Purana Journal (CSV) upload karein", type=["csv"])
+        if uploaded_csv is not None:
+            try:
+                st.session_state.journal = pd.read_csv(uploaded_csv).to_dict("records")
+                st.success("Journal load ho gaya!")
+            except Exception as e:
+                st.error(f"Error: {e}")
+
+        with st.form("pro_journal_form", clear_on_submit=True):
+            j1, j2, j3 = st.columns(3)
+            with j1:
+                j_sym = st.text_input("Symbol", value=symbol)
+                j_dir = st.selectbox("Direction", ["Long", "Short"])
+            with j2:
+                j_entry = st.number_input("Entry Price", min_value=0.0, value=0.0, step=1.0)
+                j_exit = st.number_input("Exit Price", min_value=0.0, value=0.0, step=1.0)
+            with j3:
+                j_qty = st.number_input("Qty", min_value=1, value=1, step=1)
+                j_fees = st.number_input("Fees & Charges", min_value=0.0, value=0.0, step=5.0)
+            if st.form_submit_button("✅ Save Trade", use_container_width=True):
+                gross = (j_exit - j_entry) * j_qty if j_dir == "Long" else (j_entry - j_exit) * j_qty
+                net = round(gross - j_fees, 2)
+                st.session_state.journal.append({
+                    "Date": datetime.now().strftime("%d %b %H:%M"),
+                    "Symbol": j_sym.upper(),
+                    "Direction": j_dir,
+                    "Qty": j_qty,
+                    "Entry": round(j_entry, 2),
+                    "Exit": round(j_exit, 2),
+                    "Fees": round(j_fees, 2),
+                    "P&L": net
+                })
+                st.rerun()
+
+    if st.session_state.journal:
+        j_df = pd.DataFrame(st.session_state.journal)
+        total_t = len(j_df)
+        wins_df = j_df[j_df["P&L"] > 0]
+        loss_df = j_df[j_df["P&L"] < 0]
+        win_cnt, loss_cnt = len(wins_df), len(loss_df)
+        wr = round((win_cnt / total_t) * 100, 1) if total_t else 0.0
+        net_pnl = round(j_df["P&L"].sum(), 2)
+        total_fees = round(j_df["Fees"].sum(), 2) if "Fees" in j_df.columns else 0.0
+
+        gross_win = wins_df["P&L"].sum()
+        gross_loss = abs(loss_df["P&L"].sum())
+        profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else (round(gross_win, 2) if gross_win > 0 else 0.0)
+        expectancy = round(net_pnl / total_t, 2) if total_t else 0.0
+        avg_win = round(wins_df["P&L"].mean(), 1) if win_cnt else 0.0
+        avg_loss = round(abs(loss_df["P&L"].mean()), 1) if loss_cnt else 0.0
+
+        long_df = j_df[j_df["Direction"] == "Long"]
+        short_df = j_df[j_df["Direction"] == "Short"]
+        long_pnl = round(long_df["P&L"].sum(), 2)
+        short_pnl = round(short_df["P&L"].sum(), 2)
+
+        pnl_cls = "green-txt" if net_pnl >= 0 else "red-txt"
+        st.markdown(f"""
+        <div class="ob-card-neutral">
+            <div class="muted">Net P&L</div>
+            <div style="font-size:28px;" class="{pnl_cls}">{curr_sym}{net_pnl:+,.2f}</div>
+            <div class="muted" style="margin-top:4px;">{total_t} trades • {win_cnt} wins • {curr_sym}{total_fees:,.0f} fees</div>
+            <div style="display:flex; gap:20px; margin-top:12px; font-size:13px;">
+                <div>📈 <b>Long</b> ({len(long_df)}): <span class="{'green-txt' if long_pnl>=0 else 'red-txt'}">{curr_sym}{long_pnl:+,.0f}</span></div>
+                <div>📉 <b>Short</b> ({len(short_df)}): <span class="{'green-txt' if short_pnl>=0 else 'red-txt'}">{curr_sym}{short_pnl:+,.0f}</span></div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        # Cumulative P&L vs Drawdown Chart
+        j_df["Cum_PnL"] = j_df["P&L"].cumsum()
+        j_df["Peak"] = j_df["Cum_PnL"].cummax().clip(lower=0)
+        j_df["Drawdown"] = j_df["Cum_PnL"] - j_df["Peak"]
+
+        eq_fig = go.Figure()
+        eq_fig.add_trace(go.Scatter(
+            x=list(range(1, len(j_df) + 1)), y=j_df["Cum_PnL"],
+            name="Cumulative P&L", mode="lines",
+            line=dict(color="#818cf8", width=2.5),
+            fill="tozeroy", fillcolor="rgba(129, 140, 248, 0.14)"
+        ))
+        eq_fig.add_trace(go.Scatter(
+            x=list(range(1, len(j_df) + 1)), y=j_df["Drawdown"],
+            name="Drawdown", mode="lines",
+            line=dict(color="#f87171", width=2)
+        ))
+        eq_fig.update_layout(
+            template="plotly_dark", height=250,
+            paper_bgcolor="#0e131d", plot_bgcolor="#0e131d",
+            margin=dict(l=10, r=10, t=10, b=10),
+            xaxis=dict(title="Trade #", gridcolor="#1f2937"),
+            yaxis=dict(gridcolor="#1f2937"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0)
+        )
+        st.plotly_chart(eq_fig, use_container_width=True)
+
+        # 4-Box Pro Analytics Grid
+        g1, g2 = st.columns(2)
+        with g1:
+            st.markdown(f"""
+            <div class="journal-stat-box">
+                <div class="muted">Win rate</div>
+                <div style="font-size:20px; font-weight:700;">{wr}%</div>
+                <div class="muted">{win_cnt} of {total_t} trades</div>
+            </div>
+            <div class="journal-stat-box">
+                <div class="muted">Expectancy</div>
+                <div style="font-size:20px;" class="{'green-txt' if expectancy>=0 else 'red-txt'}">{curr_sym}{expectancy:+,.2f}</div>
+                <div class="muted">per trade</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with g2:
+            st.markdown(f"""
+            <div class="journal-stat-box">
+                <div class="muted">Profit factor</div>
+                <div style="font-size:20px;" class="green-txt">{profit_factor}</div>
+                <div class="muted">{curr_sym}{gross_win:,.0f} won • {curr_sym}{gross_loss:,.0f} lost</div>
+            </div>
+            <div class="journal-stat-box">
+                <div class="muted">Avg win / loss</div>
+                <div style="font-size:18px;"><span class="green-txt">{curr_sym}{avg_win:,.0f}</span> / <span class="red-txt">{curr_sym}{avg_loss:,.0f}</span></div>
+                <div class="muted">payoff ratio</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        # Styled Trade List (Long / Short Badges)
+        st.markdown("##### 📋 Trade History")
+        for row in reversed(st.session_state.journal):
+            badge = '<span class="badge-bull">Long</span>' if row["Direction"] == "Long" else '<span class="badge-bear">Short</span>'
+            p_cls = "green-txt" if row["P&L"] >= 0 else "red-txt"
+            st.markdown(f"""
+            <div class="journal-row">
+                <div>
+                    <div><b>{row['Symbol']}</b> &nbsp;{badge}</div>
+                    <div class="muted">{row['Date']} • Qty {row['Qty']}</div>
+                </div>
+                <div style="text-align:right;">
+                    <div class="{p_cls}" style="font-size:15px;">{curr_sym}{row['P&L']:+,.2f}</div>
+                    <div class="muted">{row['Entry']} → {row['Exit']}</div>
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        c_dl, c_clr = st.columns(2)
+        with c_dl:
+            st.download_button("⬇️ Download CSV", j_df.to_csv(index=False).encode("utf-8"), file_name=f"journal_{datetime.now().strftime('%Y%m%d')}.csv", mime="text/csv", use_container_width=True)
+        with c_clr:
+            if st.button("🗑️ Clear Journal", use_container_width=True):
+                st.session_state.journal = []
+                st.rerun()
+    else:
+        st.info("Abhi journal khali hai. Upar '➕ Naya Trade Add Karein' se apna pehla paper trade add karo—turant Cumulative P&L graph aur Pro Stats dikhne lagenge!")
